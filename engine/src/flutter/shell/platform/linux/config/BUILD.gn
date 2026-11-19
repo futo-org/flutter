@@ -11,6 +11,14 @@ _pkg_configs = [
     package = "x11"
   },
   {
+    name = "x11_xcb"
+    package = "x11-xcb"
+  },
+  {
+    name = "xcb"
+    package = "xcb"
+  },
+  {
     name = "gtk"
     package = "gtk+-3.0"
   },

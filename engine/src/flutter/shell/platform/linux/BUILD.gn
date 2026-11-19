@@ -107,6 +107,8 @@ source_set("flutter_linux_sources") {
     "//flutter/shell/platform/linux/config:gtk",
     "//flutter/shell/platform/linux/config:wayland_client",
     "//flutter/shell/platform/linux/config:wayland_egl",
+    "//flutter/shell/platform/linux/config:x11_xcb",
+    "//flutter/shell/platform/linux/config:xcb",
   ]
 
   public_configs = [ ":disable_warnings" ]
@@ -186,6 +188,8 @@ source_set("flutter_linux_sources") {
     "fl_wayland_display.cc",
     "fl_window_monitor.cc",
     "fl_window_state_monitor.cc",
+    "fl_x11_pixmap.cc",
+    "fl_x11_pixmap_frame.cc",
   ]
 
   # Set flag to stop headers being directly included (library users should not do this)
@@ -291,6 +295,7 @@ executable("flutter_linux_unittests") {
     "fl_wayland_display_test.cc",
     "fl_window_monitor_test.cc",
     "fl_window_state_monitor_test.cc",
+    "fl_x11_pixmap_frame_test.cc",
     "testing/fl_mock_binary_messenger.cc",
     "testing/fl_test.cc",
     "testing/fl_test_gtk_logs.cc",

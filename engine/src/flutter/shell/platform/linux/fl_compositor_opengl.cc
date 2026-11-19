@@ -82,34 +82,70 @@ static void composite_layer(FlCompositorOpenGL* self,
   glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
+// OpenGL state changed when drawing with the compositor shader. All bindings
+// must be restored to their original values because Skia expects that its
+// bindings have not been altered.
+typedef struct {
+  GLint texture_binding;
+  GLint vao_binding;
+  GLint array_buffer_binding;
+  GLint read_framebuffer_binding;
+  GLint current_program;
+  GLboolean scissor_test;
+  GLboolean blend;
+  GLint src_rgb;
+  GLint src_alpha;
+  GLint dst_rgb;
+  GLint dst_alpha;
+  GLfloat clear_color[4];
+  GLint viewport[4];
+} SavedState;
+
+static void save_state(SavedState* state) {
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &state->texture_binding);
+  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &state->vao_binding);
+  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &state->array_buffer_binding);
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &state->read_framebuffer_binding);
+  glGetIntegerv(GL_CURRENT_PROGRAM, &state->current_program);
+  state->scissor_test = glIsEnabled(GL_SCISSOR_TEST);
+  state->blend = glIsEnabled(GL_BLEND);
+  glGetIntegerv(GL_BLEND_SRC_RGB, &state->src_rgb);
+  glGetIntegerv(GL_BLEND_SRC_ALPHA, &state->src_alpha);
+  glGetIntegerv(GL_BLEND_DST_RGB, &state->dst_rgb);
+  glGetIntegerv(GL_BLEND_DST_ALPHA, &state->dst_alpha);
+  glGetFloatv(GL_COLOR_CLEAR_VALUE, state->clear_color);
+  glGetIntegerv(GL_VIEWPORT, state->viewport);
+}
+
+static void set_enabled(GLenum cap, GLboolean enabled) {
+  if (enabled) {
+    glEnable(cap);
+  } else {
+    glDisable(cap);
+  }
+}
+
+static void restore_state(const SavedState* state) {
+  set_enabled(GL_BLEND, state->blend);
+  set_enabled(GL_SCISSOR_TEST, state->scissor_test);
+  glClearColor(state->clear_color[0], state->clear_color[1],
+               state->clear_color[2], state->clear_color[3]);
+  glBindTexture(GL_TEXTURE_2D, state->texture_binding);
+  glBindVertexArray(state->vao_binding);
+  glBindBuffer(GL_ARRAY_BUFFER, state->array_buffer_binding);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, state->read_framebuffer_binding);
+  glUseProgram(state->current_program);
+  glBlendFuncSeparate(state->src_rgb, state->dst_rgb, state->src_alpha,
+                      state->dst_alpha);
+  glViewport(state->viewport[0], state->viewport[1], state->viewport[2],
+             state->viewport[3]);
+}
+
 void fl_compositor_opengl_composite_layers(FlCompositorOpenGL* self,
                                            const FlutterLayer** layers,
                                            size_t layers_count) {
-  // Save bindings that are set by this function.  All bindings must be restored
-  // to their original values because Skia expects that its bindings have not
-  // been altered.
-  GLint saved_texture_binding;
-  glGetIntegerv(GL_TEXTURE_BINDING_2D, &saved_texture_binding);
-  GLint saved_vao_binding;
-  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &saved_vao_binding);
-  GLint saved_array_buffer_binding;
-  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &saved_array_buffer_binding);
-  GLint saved_read_framebuffer_binding;
-  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &saved_read_framebuffer_binding);
-  GLint saved_current_program;
-  glGetIntegerv(GL_CURRENT_PROGRAM, &saved_current_program);
-  GLboolean saved_scissor_test = glIsEnabled(GL_SCISSOR_TEST);
-  GLboolean saved_blend = glIsEnabled(GL_BLEND);
-  GLint saved_src_rgb;
-  glGetIntegerv(GL_BLEND_SRC_RGB, &saved_src_rgb);
-  GLint saved_src_alpha;
-  glGetIntegerv(GL_BLEND_SRC_ALPHA, &saved_src_alpha);
-  GLint saved_dst_rgb;
-  glGetIntegerv(GL_BLEND_DST_RGB, &saved_dst_rgb);
-  GLint saved_dst_alpha;
-  glGetIntegerv(GL_BLEND_DST_ALPHA, &saved_dst_alpha);
-  GLfloat saved_clear_color[4] = {0.0, 0.0, 0.0, 0.0};
-  glGetFloatv(GL_COLOR_CLEAR_VALUE, saved_clear_color);
+  SavedState state = {};
+  save_state(&state);
 
   size_t width = layers_count > 0 ? layers[0]->size.width : 0;
   size_t height = layers_count > 0 ? layers[0]->size.height : 0;
@@ -168,26 +204,35 @@ void fl_compositor_opengl_composite_layers(FlCompositorOpenGL* self,
 
   glDeleteVertexArrays(1, &vao);
 
-  if (saved_blend) {
-    glEnable(GL_BLEND);
-  } else {
-    glDisable(GL_BLEND);
-  }
-  if (saved_scissor_test) {
-    glEnable(GL_SCISSOR_TEST);
-  } else {
-    glDisable(GL_SCISSOR_TEST);
-  }
+  restore_state(&state);
+}
 
-  glClearColor(saved_clear_color[0], saved_clear_color[1], saved_clear_color[2],
-               saved_clear_color[3]);
-  glBindTexture(GL_TEXTURE_2D, saved_texture_binding);
-  glBindVertexArray(saved_vao_binding);
-  glBindBuffer(GL_ARRAY_BUFFER, saved_array_buffer_binding);
-  glBindFramebuffer(GL_READ_FRAMEBUFFER, saved_read_framebuffer_binding);
-  glUseProgram(saved_current_program);
-  glBlendFuncSeparate(saved_src_rgb, saved_dst_rgb, saved_src_alpha,
-                      saved_dst_alpha);
+void fl_compositor_opengl_draw_flipped(FlCompositorOpenGL* self,
+                                       FlFramebuffer* source) {
+  g_return_if_fail(FL_IS_COMPOSITOR_OPENGL(self));
+
+  SavedState state = {};
+  save_state(&state);
+
+  GLuint vao;
+  glGenVertexArrays(1, &vao);
+  glBindVertexArray(vao);
+
+  // The source is copied as is, rather than blended with what was there.
+  glDisable(GL_BLEND);
+  glDisable(GL_SCISSOR_TEST);
+
+  glViewport(0, 0, fl_framebuffer_get_width(source),
+             fl_framebuffer_get_height(source));
+  fl_compositor_opengl_shader_use(self->shader);
+  fl_compositor_opengl_shader_set_offset(self->shader, 0, 0);
+  fl_compositor_opengl_shader_set_scale(self->shader, 1, -1);
+  glBindTexture(GL_TEXTURE_2D, fl_framebuffer_get_texture_id(source));
+  glDrawArrays(GL_TRIANGLES, 0, 6);
+
+  glDeleteVertexArrays(1, &vao);
+
+  restore_state(&state);
 }
 
 FlOpenGLManager* fl_compositor_opengl_get_opengl_manager(

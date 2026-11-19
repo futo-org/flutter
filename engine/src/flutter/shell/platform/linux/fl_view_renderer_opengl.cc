@@ -9,6 +9,7 @@
 #include "flutter/shell/platform/linux/fl_opengl_frame.h"
 #include "flutter/shell/platform/linux/fl_opengl_manager.h"
 #include "flutter/shell/platform/linux/fl_task_runner.h"
+#include "flutter/shell/platform/linux/fl_x11_pixmap_frame.h"
 
 // Maximum time to wait for a frame to be ready before giving up and rendering.
 static constexpr gint64 kRenderTimeoutMicroseconds = 100000;  // 100ms
@@ -22,14 +23,19 @@ struct _FlViewRendererOpenGL {
   // TRUE if the view size should be controlled by Flutter.
   gboolean sized_to_content;
 
-  // Rendering context for OpenGL.
-  GdkGLContext* render_context;
-
   // Combines layers into frame.
   FlCompositorOpenGL* compositor;
 
-  // Manages the framebuffer the current frame is composited into.
+  // Holds the current frame in X11 pixmaps, so it stays on the GPU. NULL if
+  // pixmaps can't be used, then [frame] is used instead.
+  FlX11PixmapFrame* pixmap_frame;
+
+  // Holds the current frame in CPU memory, so it can be drawn with
+  // [render_context].
   FlOpenGLFrame* frame;
+
+  // Rendering context for OpenGL, used to draw [frame].
+  GdkGLContext* render_context;
 
   // Task runner to wait for frames on.
   FlTaskRunner* task_runner;
@@ -47,7 +53,9 @@ G_DEFINE_TYPE(FlViewRendererOpenGL,
 static void get_frame_size(FlViewRendererOpenGL* self,
                            size_t* width,
                            size_t* height) {
-  if (self->frame != nullptr) {
+  if (self->pixmap_frame != nullptr) {
+    fl_x11_pixmap_frame_get_size(self->pixmap_frame, width, height);
+  } else if (self->frame != nullptr) {
     fl_opengl_frame_get_size(self->frame, width, height);
   } else {
     *width = 0;
@@ -113,27 +121,40 @@ static void wait_for_frame(FlViewRendererOpenGL* self,
   }
 }
 
+// Sets up drawing frames by reading them back into CPU memory and drawing them
+// with a GTK OpenGL context. Returns FALSE if the context can't be created.
+static gboolean setup_cpu_frame(FlViewRendererOpenGL* self) {
+  g_autoptr(GError) error = nullptr;
+  self->render_context = gdk_window_create_gl_context(
+      gtk_widget_get_window(GTK_WIDGET(self)), &error);
+  if (self->render_context == nullptr) {
+    g_warning("Failed to create OpenGL context: %s", error->message);
+    return FALSE;
+  }
+
+  if (!gdk_gl_context_realize(self->render_context, &error)) {
+    g_warning("Failed to realize OpenGL context: %s", error->message);
+    g_clear_object(&self->render_context);
+    return FALSE;
+  }
+
+  self->frame = fl_opengl_frame_new();
+  return TRUE;
+}
+
 // Implements GtkWidget::realize.
 static void fl_view_renderer_opengl_realize(GtkWidget* widget) {
   FlViewRendererOpenGL* self = FL_VIEW_RENDERER_OPENGL(widget);
 
   GTK_WIDGET_CLASS(fl_view_renderer_opengl_parent_class)->realize(widget);
 
-  g_autoptr(GError) error = nullptr;
-  self->render_context = gdk_window_create_gl_context(
-      gtk_widget_get_window(GTK_WIDGET(self)), &error);
-  if (self->render_context == nullptr) {
-    g_warning("Failed to create OpenGL context: %s", error->message);
+  self->pixmap_frame =
+      fl_x11_pixmap_frame_new(fl_engine_get_opengl_manager(self->engine),
+                              gtk_widget_get_display(widget));
+  if (self->pixmap_frame == nullptr && !setup_cpu_frame(self)) {
     return;
   }
 
-  if (!gdk_gl_context_realize(self->render_context, &error)) {
-    g_warning("Failed to realize OpenGL context: %s", error->message);
-    g_clear_object(&self->render_context);
-    return;
-  }
-
-  self->frame = fl_opengl_frame_new();
   self->task_runner =
       FL_TASK_RUNNER(g_object_ref(fl_engine_get_task_runner(self->engine)));
   self->compositor =
@@ -167,21 +188,21 @@ static gboolean fl_view_renderer_opengl_draw(GtkWidget* widget, cairo_t* cr) {
     wait_for_frame(self, window, scale_factor);
   }
 
-  // The frame is drawn from an OpenGL texture, so make a context current that
-  // can access it. This is deliberately not cleared once the frame is drawn -
-  // GTK makes the context it needs current before using OpenGL but doesn't
-  // check that this succeeded, and then uses whatever context is current. If
-  // that is nothing it dereferences NULL and crashes.
-  //
-  // Leaving this context current gives GTK one to fall back on. It is created
-  // on the same window and shares with the context GTK would have used itself,
-  // so GTK can safely draw with it.
-  if (self->render_context != nullptr) {
-    gdk_gl_context_make_current(self->render_context);
-  }
-
   gboolean result = FALSE;
-  if (self->frame != nullptr) {
+  if (self->pixmap_frame != nullptr) {
+    result = fl_x11_pixmap_frame_draw(self->pixmap_frame, cr, scale_factor);
+  } else if (self->frame != nullptr) {
+    // The frame is drawn from an OpenGL texture, so make a context current that
+    // can access it. This is deliberately not cleared once the frame is drawn -
+    // GTK makes the context it needs current before using OpenGL but doesn't
+    // check that this succeeded, and then uses whatever context is current. If
+    // that is nothing it dereferences NULL and crashes.
+    //
+    // Leaving this context current gives GTK one to fall back on. It is created
+    // on the same window and shares with the context GTK would have used
+    // itself, so GTK can safely draw with it.
+    gdk_gl_context_make_current(self->render_context);
+
     size_t width = gdk_window_get_width(window) * scale_factor;
     size_t height = gdk_window_get_height(window) * scale_factor;
     result = fl_opengl_frame_draw(self->frame, cr, window, scale_factor, width,
@@ -206,8 +227,13 @@ static void fl_view_renderer_opengl_present_layers(FlViewRenderer* renderer,
   }
 
   g_mutex_lock(&self->frame_mutex);
-  fl_opengl_frame_composite(self->frame, self->compositor, layers,
-                            layers_count);
+  if (self->pixmap_frame != nullptr) {
+    fl_x11_pixmap_frame_composite(self->pixmap_frame, self->compositor, layers,
+                                  layers_count);
+  } else {
+    fl_opengl_frame_composite(self->frame, self->compositor, layers,
+                              layers_count);
+  }
   g_mutex_unlock(&self->frame_mutex);
 
   // Wake up the GTK thread if it is waiting for this frame.
@@ -237,6 +263,7 @@ static void fl_view_renderer_opengl_finalize(GObject* object) {
   // holds a strong reference on the view (and thus this renderer) while
   // presenting.
   g_clear_object(&self->compositor);
+  g_clear_object(&self->pixmap_frame);
   g_clear_object(&self->frame);
 
   G_OBJECT_CLASS(fl_view_renderer_opengl_parent_class)->finalize(object);

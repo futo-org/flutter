@@ -53,6 +53,10 @@ typedef struct {
   int dummy;
 } MockSync;
 
+typedef struct {
+  int dummy;
+} MockImage;
+
 static MockEpoxy* mock = nullptr;
 static bool display_initialized = false;
 static MockDisplay mock_display;
@@ -60,6 +64,7 @@ static MockConfig mock_config;
 static MockContext mock_context;
 static MockSurface mock_surface;
 static MockSync mock_sync;
+static MockImage mock_image;
 
 static EGLint mock_error = EGL_SUCCESS;
 
@@ -74,6 +79,11 @@ MockEpoxy::MockEpoxy() {
   ON_CALL(*this, eglClientWaitSyncKHR)
       .WillByDefault(::testing::Return(EGL_CONDITION_SATISFIED_KHR));
   ON_CALL(*this, eglWaitSyncKHR).WillByDefault(::testing::Return(EGL_TRUE));
+  ON_CALL(*this, eglCreateImageKHR)
+      .WillByDefault(::testing::Return(&mock_image));
+  ON_CALL(*this, eglDestroyImageKHR).WillByDefault(::testing::Return(EGL_TRUE));
+  ON_CALL(*this, glCheckFramebufferStatus)
+      .WillByDefault(::testing::Return(GL_FRAMEBUFFER_COMPLETE));
 }
 
 MockEpoxy::~MockEpoxy() {
@@ -464,6 +474,18 @@ EGLint _eglWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags) {
   return mock->eglWaitSyncKHR(dpy, sync, flags);
 }
 
+EGLImageKHR _eglCreateImageKHR(EGLDisplay dpy,
+                               EGLContext ctx,
+                               EGLenum target,
+                               EGLClientBuffer buffer,
+                               const EGLint* attrib_list) {
+  return mock->eglCreateImageKHR(dpy, ctx, target, buffer, attrib_list);
+}
+
+EGLBoolean _eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image) {
+  return mock->eglDestroyImageKHR(dpy, image);
+}
+
 static GLuint bound_texture_2d;
 
 static std::map<GLenum, GLuint> framebuffer_renderbuffers;
@@ -544,6 +566,12 @@ void _glDeleteTextures(GLsizei n, const GLuint* textures) {
     mock->glDeleteTextures(n, textures);
   }
 }
+
+static GLenum _glCheckFramebufferStatus(GLenum target) {
+  return mock->glCheckFramebufferStatus(target);
+}
+
+static void _glEGLImageTargetTexture2DOES(GLenum target, GLeglImageOES image) {}
 
 void _glFinish() {
   if (mock) {
@@ -862,9 +890,17 @@ EGLint (*epoxy_eglClientWaitSyncKHR)(EGLDisplay dpy,
                                      EGLint flags,
                                      EGLTimeKHR timeout);
 EGLint (*epoxy_eglWaitSyncKHR)(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags);
+EGLImageKHR (*epoxy_eglCreateImageKHR)(EGLDisplay dpy,
+                                       EGLContext ctx,
+                                       EGLenum target,
+                                       EGLClientBuffer buffer,
+                                       const EGLint* attrib_list);
+EGLBoolean (*epoxy_eglDestroyImageKHR)(EGLDisplay dpy, EGLImageKHR image);
 
 void (*epoxy_glAttachShader)(GLuint program, GLuint shader);
 void (*epoxy_glBindFramebuffer)(GLenum target, GLuint framebuffer);
+GLenum (*epoxy_glCheckFramebufferStatus)(GLenum target);
+void (*epoxy_glEGLImageTargetTexture2DOES)(GLenum target, GLeglImageOES image);
 void (*epoxy_glBindRenderbuffer)(GLenum target, GLuint renderbuffer);
 void (*epoxy_glBindTexture)(GLenum target, GLuint texture);
 void (*epoxy_glBlitFramebuffer)(GLint srcX0,
@@ -971,9 +1007,13 @@ static void library_init() {
   epoxy_eglDestroySyncKHR = _eglDestroySyncKHR;
   epoxy_eglClientWaitSyncKHR = _eglClientWaitSyncKHR;
   epoxy_eglWaitSyncKHR = _eglWaitSyncKHR;
+  epoxy_eglCreateImageKHR = _eglCreateImageKHR;
+  epoxy_eglDestroyImageKHR = _eglDestroyImageKHR;
 
   epoxy_glAttachShader = _glAttachShader;
   epoxy_glBindFramebuffer = _glBindFramebuffer;
+  epoxy_glCheckFramebufferStatus = _glCheckFramebufferStatus;
+  epoxy_glEGLImageTargetTexture2DOES = _glEGLImageTargetTexture2DOES;
   epoxy_glBindRenderbuffer = _glBindRenderbuffer;
   epoxy_glBindTexture = _glBindTexture;
   epoxy_glBlitFramebuffer = _glBlitFramebuffer;

@@ -96,3 +96,14 @@ void fl_gl_fence_wait(FlGLFence* self) {
 
   eglWaitSyncKHR(self->display, self->sync, 0);
 }
+
+void fl_gl_fence_wait_for_completion(FlGLFence* self) {
+  g_return_if_fail(FL_IS_GL_FENCE(self));
+
+  // Nothing to wait for if the fence couldn't be created.
+  if (self->sync == EGL_NO_SYNC_KHR) {
+    return;
+  }
+
+  client_wait(self);
+}

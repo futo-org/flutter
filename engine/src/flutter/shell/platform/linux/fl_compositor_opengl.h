@@ -77,6 +77,19 @@ void fl_compositor_opengl_composite_layers(FlCompositorOpenGL* compositor,
                                            size_t layers_count);
 
 /**
+ * fl_compositor_opengl_draw_flipped:
+ * @compositor: an #FlCompositorOpenGL.
+ * @source: the framebuffer to draw.
+ *
+ * Draws @source upside down into the OpenGL framebuffer bound to the current
+ * OpenGL context, which must be the same size. This converts between the bottom
+ * row first order OpenGL uses and the top row first order of other APIs. It is
+ * drawn rather than blitted so the framebuffers can have different formats.
+ */
+void fl_compositor_opengl_draw_flipped(FlCompositorOpenGL* compositor,
+                                       FlFramebuffer* source);
+
+/**
  * fl_compositor_opengl_get_frame_format:
  * @layers: layers the frame is composited from.
  * @layers_count: number of layers.

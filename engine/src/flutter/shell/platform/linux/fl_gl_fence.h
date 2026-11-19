@@ -56,6 +56,17 @@ FlGLFence* fl_gl_fence_new(FlOpenGLManager* opengl_manager);
  */
 void fl_gl_fence_wait(FlGLFence* fence);
 
+/**
+ * fl_gl_fence_wait_for_completion:
+ * @fence: an #FlGLFence.
+ *
+ * Blocks the calling thread until @fence is reached. Requires a context on the
+ * same display to be current, but unlike fl_gl_fence_wait() it doesn't have to
+ * be the context that uses the rendering, so this can be used when the
+ * rendering is going to be used outside of OpenGL, e.g. by the X server.
+ */
+void fl_gl_fence_wait_for_completion(FlGLFence* fence);
+
 G_END_DECLS
 
 #endif  // FLUTTER_SHELL_PLATFORM_LINUX_FL_GL_FENCE_H_

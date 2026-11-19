@@ -35,6 +35,17 @@ class MockEpoxy {
   MOCK_METHOD(EGLint,
               eglWaitSyncKHR,
               (EGLDisplay dpy, EGLSyncKHR sync, EGLint flags));
+  MOCK_METHOD(EGLImageKHR,
+              eglCreateImageKHR,
+              (EGLDisplay dpy,
+               EGLContext ctx,
+               EGLenum target,
+               EGLClientBuffer buffer,
+               const EGLint* attrib_list));
+  MOCK_METHOD(EGLBoolean,
+              eglDestroyImageKHR,
+              (EGLDisplay dpy, EGLImageKHR image));
+  MOCK_METHOD(GLenum, glCheckFramebufferStatus, (GLenum target));
   MOCK_METHOD(void, glClear, (GLbitfield mask));
   MOCK_METHOD(void, glClearColor, (GLfloat r, GLfloat g, GLfloat b, GLfloat a));
   MOCK_METHOD(void,
