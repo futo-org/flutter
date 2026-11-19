@@ -1,0 +1,43 @@
+[env]
+DEPOT_TOOLS = "{{env.HOME}}/.cache/depot_tools"
+_.path = ["{{env.HOME}}/.cache/depot_tools", "{{config_root}}/engine/src/flutter/bin"]
+
+[tasks."engine:sync"]
+description = "Install depot_tools if missing and sync engine dependencies with gclient"
+run = """
+#!/usr/bin/env bash
+set -e
+
+if [ ! -d "$DEPOT_TOOLS" ]; then
+  git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT_TOOLS"
+fi
+
+if [ ! -f .gclient ]; then
+  cp engine/scripts/standard.gclient .gclient
+fi
+
+gclient sync -D
+"""
+
+[tasks."engine:build"]
+description = "Build the host engine with the given config and link its sky_engine package into the tool cache"
+hide = true
+usage = 'arg "<config>"'
+run = """
+#!/usr/bin/env bash
+set -e
+
+et build -c "$usage_config"
+
+mkdir -p bin/cache/pkg
+rm -rf bin/cache/pkg/sky_engine
+ln -s "$PWD/engine/src/out/$usage_config/gen/dart-pkg/sky_engine" bin/cache/pkg/sky_engine
+"""
+
+[tasks."engine:build:debug"]
+description = "Build the host engine in debug mode"
+run = [{ task = "engine:build host_debug" }]
+
+[tasks."engine:build:release"]
+description = "Build the host engine in release mode"
+run = [{ task = "engine:build host_release" }]
