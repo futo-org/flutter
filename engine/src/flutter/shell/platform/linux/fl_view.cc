@@ -94,6 +94,20 @@ static void first_frame_cb(FlView* self) {
   g_signal_emit(self, fl_view_signals[SIGNAL_FIRST_FRAME], 0);
 }
 
+static void update_vsync_window(FlView* self) {
+  GdkWindow* window =
+      gtk_widget_get_window(gtk_widget_get_toplevel(GTK_WIDGET(self)));
+  if (window != nullptr) {
+    fl_engine_set_vsync_window(self->engine, window);
+  }
+}
+
+// Signal handler for GtkWidget::configure-event
+static gboolean window_configure_event_cb(FlView* self) {
+  update_vsync_window(self);
+  return FALSE;
+}
+
 // Signal handler for GtkWidget::delete-event
 static gboolean window_delete_event_cb(FlView* self) {
   fl_engine_request_app_exit(self->engine);
@@ -521,6 +535,9 @@ static void realize_cb(FlView* self) {
   g_signal_connect_object(toplevel_window, "delete-event",
                           G_CALLBACK(window_delete_event_cb), self,
                           G_CONNECT_SWAPPED);
+  g_signal_connect_object(toplevel_window, "configure-event",
+                          G_CALLBACK(window_configure_event_cb), self,
+                          G_CONNECT_SWAPPED);
 
   // Flutter engine will need to make the context current from raster thread
   // during initialization.
@@ -533,6 +550,7 @@ static void realize_cb(FlView* self) {
   }
 
   setup_cursor(self);
+  update_vsync_window(self);
 
   handle_geometry_changed(self);
 }

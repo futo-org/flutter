@@ -25,6 +25,7 @@
 #include "flutter/shell/platform/linux/fl_settings_handler.h"
 #include "flutter/shell/platform/linux/fl_texture_gl_private.h"
 #include "flutter/shell/platform/linux/fl_texture_registrar_private.h"
+#include "flutter/shell/platform/linux/fl_x11_vsync.h"
 #include "flutter/shell/platform/linux/public/flutter_linux/fl_plugin_registry.h"
 
 // Unique number associated with platform tasks.
@@ -46,6 +47,8 @@ struct _FlEngine {
 
   // Watches for monitors changes to update engine.
   FlDisplayMonitor* display_monitor;
+
+  FlX11Vsync* vsync;
 
   // Type of rendering performed.
   FlutterRendererType renderer_type;
@@ -592,6 +595,11 @@ static void fl_engine_set_property(GObject* object,
 static void fl_engine_dispose(GObject* object) {
   FlEngine* self = FL_ENGINE(object);
 
+  // The engine has to get back any pending vsync request before it shuts down.
+  if (self->vsync != nullptr) {
+    fl_x11_vsync_stop(self->vsync);
+  }
+
   if (self->engine != nullptr) {
     if (self->embedder_api.Shutdown(self->engine) != kSuccess) {
       g_warning("Failed to shutdown Flutter engine");
@@ -611,6 +619,7 @@ static void fl_engine_dispose(GObject* object) {
 
   g_clear_object(&self->project);
   g_clear_object(&self->display_monitor);
+  g_clear_object(&self->vsync);
   g_clear_object(&self->opengl_manager);
   g_clear_object(&self->texture_registrar);
   g_clear_object(&self->binary_messenger);
@@ -758,6 +767,25 @@ FlDisplayMonitor* fl_engine_get_display_monitor(FlEngine* self) {
   return self->display_monitor;
 }
 
+// Called by FlX11Vsync when a frame can start.
+static void vsync_ready_cb(intptr_t baton,
+                           uint64_t frame_start_time_nanos,
+                           uint64_t frame_target_time_nanos,
+                           gpointer user_data) {
+  FlEngine* self = static_cast<FlEngine*>(user_data);
+
+  // This can be called from the vsync thread rather than the platform thread.
+  // OnVsync only posts the frame to the UI task runner, so this is safe.
+  self->embedder_api.OnVsync(self->engine, baton, frame_start_time_nanos,
+                             frame_target_time_nanos);
+}
+
+// Called by the engine when it wants to start a frame.
+static void fl_engine_vsync_cb(void* user_data, intptr_t baton) {
+  FlEngine* self = static_cast<FlEngine*>(user_data);
+  fl_x11_vsync_wait(self->vsync, baton);
+}
+
 gboolean fl_engine_start(FlEngine* self, GError** error) {
   g_return_val_if_fail(FL_IS_ENGINE(self), FALSE);
 
@@ -881,6 +909,13 @@ gboolean fl_engine_start(FlEngine* self, GError** error) {
       reinterpret_cast<const char* const*>(dart_entrypoint_args);
   args.engine_id = reinterpret_cast<int64_t>(self);
 
+  g_clear_object(&self->vsync);
+  self->vsync =
+      fl_x11_vsync_new(gdk_display_get_default(), vsync_ready_cb, self);
+  if (self->vsync != nullptr) {
+    args.vsync_callback = fl_engine_vsync_cb;
+  }
+
   FlutterCompositor compositor = {};
   compositor.struct_size = sizeof(FlutterCompositor);
   compositor.user_data = self;
@@ -953,6 +988,14 @@ void fl_engine_notify_display_update(FlEngine* self,
       displays_length);
   if (result != kSuccess) {
     g_warning("Failed to notify display update to Flutter engine: %d", result);
+  }
+}
+
+void fl_engine_set_vsync_window(FlEngine* self, GdkWindow* window) {
+  g_return_if_fail(FL_IS_ENGINE(self));
+
+  if (self->vsync != nullptr) {
+    fl_x11_vsync_set_window(self->vsync, window);
   }
 }
 

@@ -19,6 +19,10 @@ _pkg_configs = [
     package = "xcb"
   },
   {
+    name = "xcb_present"
+    package = "xcb-present"
+  },
+  {
     name = "gtk"
     package = "gtk+-3.0"
   },

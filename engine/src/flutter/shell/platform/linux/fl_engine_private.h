@@ -128,6 +128,16 @@ void fl_engine_notify_display_update(FlEngine* engine,
                                      size_t displays_length);
 
 /**
+ * fl_engine_set_vsync_window:
+ * @engine: an #FlEngine.
+ * @window: the toplevel window the engine renders to.
+ *
+ * Sets the window to time frames to, so the engine renders at the refresh rate
+ * of the monitor it is on. Call again when the window moves.
+ */
+void fl_engine_set_vsync_window(FlEngine* engine, GdkWindow* window);
+
+/**
  * fl_engine_set_implicit_view:
  * @engine: an #FlEngine.
  * @renderable: the object that will render the implicit view.
