@@ -48,7 +48,7 @@ struct _FlEngine {
   // Watches for monitors changes to update engine.
   FlDisplayMonitor* display_monitor;
 
-  FlX11Vsync* vsync;
+  FlVsync* vsync;
 
   // Type of rendering performed.
   FlutterRendererType renderer_type;
@@ -597,7 +597,7 @@ static void fl_engine_dispose(GObject* object) {
 
   // The engine has to get back any pending vsync request before it shuts down.
   if (self->vsync != nullptr) {
-    fl_x11_vsync_stop(self->vsync);
+    fl_vsync_stop(self->vsync);
   }
 
   if (self->engine != nullptr) {
@@ -767,7 +767,7 @@ FlDisplayMonitor* fl_engine_get_display_monitor(FlEngine* self) {
   return self->display_monitor;
 }
 
-// Called by FlX11Vsync when a frame can start.
+// Called by FlVsync when a frame can start.
 static void vsync_ready_cb(intptr_t baton,
                            uint64_t frame_start_time_nanos,
                            uint64_t frame_target_time_nanos,
@@ -783,7 +783,17 @@ static void vsync_ready_cb(intptr_t baton,
 // Called by the engine when it wants to start a frame.
 static void fl_engine_vsync_cb(void* user_data, intptr_t baton) {
   FlEngine* self = static_cast<FlEngine*>(user_data);
-  fl_x11_vsync_wait(self->vsync, baton);
+  fl_vsync_wait(self->vsync, baton);
+}
+
+static FlVsync* create_vsync(FlEngine* self) {
+  FlX11Vsync* x11_vsync =
+      fl_x11_vsync_new(gdk_display_get_default(), vsync_ready_cb, self);
+  if (x11_vsync != nullptr) {
+    return FL_VSYNC(x11_vsync);
+  }
+
+  return fl_vsync_new(vsync_ready_cb, self);
 }
 
 gboolean fl_engine_start(FlEngine* self, GError** error) {
@@ -910,11 +920,8 @@ gboolean fl_engine_start(FlEngine* self, GError** error) {
   args.engine_id = reinterpret_cast<int64_t>(self);
 
   g_clear_object(&self->vsync);
-  self->vsync =
-      fl_x11_vsync_new(gdk_display_get_default(), vsync_ready_cb, self);
-  if (self->vsync != nullptr) {
-    args.vsync_callback = fl_engine_vsync_cb;
-  }
+  self->vsync = create_vsync(self);
+  args.vsync_callback = fl_engine_vsync_cb;
 
   FlutterCompositor compositor = {};
   compositor.struct_size = sizeof(FlutterCompositor);
@@ -995,7 +1002,7 @@ void fl_engine_set_vsync_window(FlEngine* self, GdkWindow* window) {
   g_return_if_fail(FL_IS_ENGINE(self));
 
   if (self->vsync != nullptr) {
-    fl_x11_vsync_set_window(self->vsync, window);
+    fl_vsync_set_window(self->vsync, window);
   }
 }
 

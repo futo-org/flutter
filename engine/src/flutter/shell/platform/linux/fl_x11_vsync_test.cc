@@ -88,7 +88,7 @@ TEST_F(FlX11VsyncTest, Wait) {
   ASSERT_NE(vsync, nullptr);
 
   uint64_t now = g_get_monotonic_time() * 1000;
-  fl_x11_vsync_wait(vsync, 1);
+  fl_vsync_wait(FL_VSYNC(vsync), 1);
   ASSERT_TRUE(WaitForCompleted(1));
 
   EXPECT_EQ(last_baton, 1);
@@ -101,11 +101,11 @@ TEST_F(FlX11VsyncTest, FramesAdvance) {
   g_autoptr(FlX11Vsync) vsync = CreateVsync();
   ASSERT_NE(vsync, nullptr);
 
-  fl_x11_vsync_wait(vsync, 1);
+  fl_vsync_wait(FL_VSYNC(vsync), 1);
   ASSERT_TRUE(WaitForCompleted(1));
   uint64_t first_start = last_start;
 
-  fl_x11_vsync_wait(vsync, 2);
+  fl_vsync_wait(FL_VSYNC(vsync), 2);
   ASSERT_TRUE(WaitForCompleted(2));
   EXPECT_EQ(last_baton, 2);
   EXPECT_GT(last_start, first_start);
@@ -118,8 +118,8 @@ TEST_F(FlX11VsyncTest, WaitForUnmappedWindow) {
   ASSERT_NE(vsync, nullptr);
   GdkWindow* window = create_window();
 
-  fl_x11_vsync_set_window(vsync, window);
-  fl_x11_vsync_wait(vsync, 1);
+  fl_vsync_set_window(FL_VSYNC(vsync), window);
+  fl_vsync_wait(FL_VSYNC(vsync), 1);
   EXPECT_TRUE(WaitForCompleted(1));
 
   gdk_window_destroy(window);
@@ -131,13 +131,13 @@ TEST_F(FlX11VsyncTest, WaitForDestroyedWindow) {
   ASSERT_NE(vsync, nullptr);
   GdkWindow* window = create_window();
 
-  fl_x11_vsync_set_window(vsync, window);
+  fl_vsync_set_window(FL_VSYNC(vsync), window);
   gdk_window_destroy(window);
   gdk_display_sync(get_display());
 
-  fl_x11_vsync_wait(vsync, 1);
+  fl_vsync_wait(FL_VSYNC(vsync), 1);
   ASSERT_TRUE(WaitForCompleted(1));
-  fl_x11_vsync_wait(vsync, 2);
+  fl_vsync_wait(FL_VSYNC(vsync), 2);
   EXPECT_TRUE(WaitForCompleted(2));
 }
 
@@ -146,8 +146,8 @@ TEST_F(FlX11VsyncTest, StopCompletesPendingRequest) {
   g_autoptr(FlX11Vsync) vsync = CreateVsync();
   ASSERT_NE(vsync, nullptr);
 
-  fl_x11_vsync_wait(vsync, 1);
-  fl_x11_vsync_stop(vsync);
+  fl_vsync_wait(FL_VSYNC(vsync), 1);
+  fl_vsync_stop(FL_VSYNC(vsync));
 
   g_mutex_lock(&mutex);
   EXPECT_EQ(completed, 1);
@@ -159,8 +159,8 @@ TEST_F(FlX11VsyncTest, WaitAfterStop) {
   g_autoptr(FlX11Vsync) vsync = CreateVsync();
   ASSERT_NE(vsync, nullptr);
 
-  fl_x11_vsync_stop(vsync);
-  fl_x11_vsync_wait(vsync, 1);
+  fl_vsync_stop(FL_VSYNC(vsync));
+  fl_vsync_wait(FL_VSYNC(vsync), 1);
 
   g_mutex_lock(&mutex);
   EXPECT_EQ(completed, 1);
