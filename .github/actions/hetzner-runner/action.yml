@@ -1,0 +1,202 @@
+name: Hetzner Runner
+description: Create or delete an ephemeral Hetzner Cloud GitHub Actions runner
+
+inputs:
+  mode:
+    description: 'create or delete'
+    required: true
+  github-token:
+    description: 'GitHub token with administration:write (create only)'
+    required: false
+    default: ''
+  hcloud-token:
+    description: 'Hetzner Cloud API token'
+    required: true
+  name:
+    description: 'Server name and runner label'
+    required: false
+    default: ''
+  server-id:
+    description: 'Hetzner server ID'
+    required: false
+    default: ''
+  server-type:
+    description: 'Hetzner server type'
+    required: false
+    default: 'cpx52'
+  image:
+    description: 'Hetzner image or snapshot ID'
+    required: false
+    default: ''
+  location:
+    description: 'Hetzner datacenter location'
+    required: false
+    default: 'nbg1'
+  runner-version:
+    description: 'GitHub Actions runner version (no leading v), or "latest" to use the newest release'
+    required: false
+    default: 'latest'
+  wait-minutes:
+    description: 'Minutes to wait for the runner to come online before deleting the server and failing; 0 does not wait (create only)'
+    required: false
+    default: '0'
+  quota-wait-minutes:
+    description: 'Minutes to keep retrying the create while the Hetzner project is at a resource limit (such as primary IPs); 0 fails at once (create only)'
+    required: false
+    default: '0'
+
+outputs:
+  label:
+    description: 'Runner label'
+    value: ${{ steps.run.outputs.label }}
+  server_id:
+    description: 'Hetzner Cloud server ID'
+    value: ${{ steps.run.outputs.server_id }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        MODE: ${{ inputs.mode }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        HCLOUD_TOKEN: ${{ inputs.hcloud-token }}
+        SERVER_TYPE: ${{ inputs.server-type }}
+        IMAGE: ${{ inputs.image }}
+        LOCATION: ${{ inputs.location }}
+        HZ_NAME: ${{ inputs.name }}
+        SERVER_ID: ${{ inputs.server-id }}
+        HZ_RUNNER_VERSION: ${{ inputs.runner-version }}
+        WAIT_MINUTES: ${{ inputs.wait-minutes }}
+        QUOTA_WAIT_MINUTES: ${{ inputs.quota-wait-minutes }}
+        REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+
+        hetzner() {
+          curl -fsS --retry 5 --retry-all-errors --retry-delay 3 \
+            -H "Authorization: Bearer ${HCLOUD_TOKEN}" "$@"
+        }
+
+        case "${MODE}" in
+          create)
+            [ -n "${HZ_NAME}" ] || { echo "::error::'name' is required for create" >&2; exit 1; }
+            [ -n "${IMAGE}" ]       || { echo "::error::'image' is required for create" >&2; exit 1; }
+            [ -n "${GH_TOKEN}" ]    || { echo "::error::'github-token' is required for create" >&2; exit 1; }
+
+            echo "Minting runner registration token..."
+            REG_TOKEN=$(curl -fsS --retry 5 --retry-all-errors -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${REPO}/actions/runners/registration-token" \
+              | jq -r '.token // empty')
+            [ -n "${REG_TOKEN}" ] || { echo "::error::failed to mint registration token" >&2; exit 1; }
+            echo "::add-mask::${REG_TOKEN}"
+
+            if [ "${HZ_RUNNER_VERSION}" = latest ]; then
+              HZ_RUNNER_VERSION=$(curl -fsS --retry 5 --retry-all-errors \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "https://api.github.com/repos/actions/runner/releases/latest" \
+                | jq -r '.tag_name // empty' || true)
+              HZ_RUNNER_VERSION="${HZ_RUNNER_VERSION#v}"
+              [ -n "${HZ_RUNNER_VERSION}" ] || { echo "::error::could not resolve the latest actions/runner release" >&2; exit 1; }
+            fi
+            echo "Runner version: ${HZ_RUNNER_VERSION}"
+
+            CLOUD_INIT=$(sed \
+              -e "s|__RUNNER_VERSION__|${HZ_RUNNER_VERSION}|g" \
+              -e "s|__REPO__|${REPO}|g" \
+              -e "s|__NAME__|${HZ_NAME}|g" \
+              -e "s|__REG_TOKEN__|${REG_TOKEN}|g" \
+              cloud-init.yml.tmpl)
+
+            BODY=$(jq -n \
+              --arg name "${HZ_NAME}" \
+              --arg server_type "${SERVER_TYPE}" \
+              --arg image "${IMAGE}" \
+              --arg location "${LOCATION}" \
+              --arg user_data "${CLOUD_INIT}" \
+              '{name:$name, server_type:$server_type, image:($image|tonumber? // $image), location:$location, user_data:$user_data, start_after_create:true}')
+
+            echo "Creating Hetzner server '${HZ_NAME}' (${SERVER_TYPE} @ ${LOCATION})..."
+            QUOTA_DEADLINE=$(( $(date +%s) + QUOTA_WAIT_MINUTES * 60 ))
+            while :; do
+              RESP_FILE=$(mktemp)
+              CODE=$(curl -sS --retry 3 --retry-delay 3 -o "${RESP_FILE}" -w '%{http_code}' \
+                -H "Authorization: Bearer ${HCLOUD_TOKEN}" \
+                -X POST -H "Content-Type: application/json" \
+                -d "${BODY}" "https://api.hetzner.cloud/v1/servers" || true)
+              RESP=$(cat "${RESP_FILE}"); rm -f "${RESP_FILE}"
+              if [ "${CODE}" = "201" ]; then
+                break
+              fi
+              # Concurrent runs share the project's quota and free it when their cleanup job deletes the server.
+              if [ "$(echo "${RESP}" | jq -r '.error.code // empty' 2>/dev/null || true)" = resource_limit_exceeded ] \
+                && [ "$(date +%s)" -lt "${QUOTA_DEADLINE}" ]; then
+                echo "Hetzner project at a resource limit ($(echo "${RESP}" | jq -r '.error.message')); retrying in 30s..."
+                sleep 30
+                continue
+              fi
+              echo "::error::Hetzner server create failed (HTTP ${CODE}): $(echo "${RESP}" | jq -r '.error.message // .error // .' 2>/dev/null || echo "${RESP}")" >&2
+              exit 1
+            done
+            SID=$(echo "${RESP}" | jq -r '.server.id // empty')
+            [ -n "${SID}" ] || { echo "::error::server created but response had no id: $(echo "${RESP}" | jq -c '.' 2>/dev/null || echo "${RESP}")" >&2; exit 1; }
+            echo "Created server ${SID}; runner will register as '${HZ_NAME}' once cloud-init completes."
+
+            {
+              echo "label=${HZ_NAME}"
+              echo "server_id=${SID}"
+            } >> "${GITHUB_OUTPUT}"
+
+            # A job waiting on a runner that never registers stays queued for up to 24 hours.
+            if [ "${WAIT_MINUTES}" != 0 ]; then
+              DEADLINE=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+              echo "Waiting up to ${WAIT_MINUTES} min for runner '${HZ_NAME}' to come online..."
+              until [ "$(curl -fsS --max-time 15 \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "https://api.github.com/repos/${REPO}/actions/runners?name=${HZ_NAME}" \
+                | jq -r '.runners[0].status // empty' || true)" = online ]; do
+                if [ "$(date +%s)" -ge "${DEADLINE}" ]; then
+                  echo "::error::runner '${HZ_NAME}' did not come online within ${WAIT_MINUTES} min; deleting server ${SID}" >&2
+                  hetzner -X DELETE "https://api.hetzner.cloud/v1/servers/${SID}" > /dev/null || true
+                  exit 1
+                fi
+                sleep 15
+              done
+              echo "Runner '${HZ_NAME}' is online."
+            fi
+            ;;
+
+          delete)
+            ID="${SERVER_ID}"
+            if [ -z "${ID}" ] && [ -n "${HZ_NAME}" ]; then
+              ID=$(hetzner "https://api.hetzner.cloud/v1/servers?name=${HZ_NAME}" | jq -r '.servers[0].id // empty')
+            fi
+            if [ -z "${ID}" ]; then
+              echo "No server matching id='${SERVER_ID}' name='${HZ_NAME}'; nothing to delete."
+              exit 0
+            fi
+            echo "Deleting server ${ID}..."
+            CODE=$(curl -sS --retry 3 --retry-delay 3 -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${HCLOUD_TOKEN}" \
+              -X DELETE "https://api.hetzner.cloud/v1/servers/${ID}" || true)
+            case "${CODE}" in
+              2*)  echo "Deleted server ${ID} (HTTP ${CODE})." ;;
+              404) echo "Server ${ID} already gone (HTTP 404)." ;;
+              *)   echo "::error::failed to delete server ${ID} (HTTP ${CODE})" >&2; exit 1 ;;
+            esac
+            ;;
+
+          *)
+            echo "::error::unknown mode '${MODE}' (expected 'create' or 'delete')" >&2
+            exit 1
+            ;;
+        esac
