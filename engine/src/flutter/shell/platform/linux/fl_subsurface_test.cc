@@ -8,10 +8,29 @@
 
 #include "flutter/shell/platform/linux/fl_wayland_display.h"
 #include "flutter/shell/platform/linux/testing/wayland_test.h"
+#include "flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h"
 
 using flutter::testing::fl_mock_wayland_free_surface;
 using flutter::testing::fl_mock_wayland_get_display;
 using flutter::testing::fl_mock_wayland_get_surface;
+using flutter::testing::fl_mock_wayland_send_discarded;
+using flutter::testing::fl_mock_wayland_send_presented;
+
+typedef struct {
+  int count;
+  gint64 time_ns;
+  gint64 frame_interval_ns;
+} Presented;
+
+static void presented_cb(FlSubsurface* subsurface,
+                         gint64 time_ns,
+                         gint64 frame_interval_ns,
+                         gpointer user_data) {
+  Presented* presented = static_cast<Presented*>(user_data);
+  presented->count++;
+  presented->time_ns = time_ns;
+  presented->frame_interval_ns = frame_interval_ns;
+}
 
 class FlSubsurfaceTest : public flutter::testing::WaylandTest {
  protected:
@@ -87,6 +106,109 @@ TEST_F(FlSubsurfaceTest, Destroy) {
 
   EXPECT_CALL(wayland, DestroyObject(::testing::StrEq("wl_subsurface")));
   EXPECT_CALL(wayland, DestroyObject(::testing::StrEq("wl_surface")));
+
+  g_object_unref(subsurface);
+}
+
+TEST_F(FlSubsurfaceTest, RequestPresentationTime) {
+  g_autoptr(FlSubsurface) subsurface = CreateSubsurface();
+  ASSERT_NE(subsurface, nullptr);
+
+  EXPECT_CALL(wayland, Request(::testing::StrEq("wp_presentation"),
+                               WP_PRESENTATION_FEEDBACK));
+  EXPECT_CALL(wayland,
+              CreateObject(::testing::StrEq("wp_presentation_feedback")));
+
+  fl_subsurface_request_presentation_time(subsurface);
+}
+
+// Only one commit is waited for at a time.
+TEST_F(FlSubsurfaceTest, RequestPresentationTimeWhilePending) {
+  g_autoptr(FlSubsurface) subsurface = CreateSubsurface();
+  ASSERT_NE(subsurface, nullptr);
+
+  EXPECT_CALL(wayland,
+              CreateObject(::testing::StrEq("wp_presentation_feedback")));
+
+  fl_subsurface_request_presentation_time(subsurface);
+  fl_subsurface_request_presentation_time(subsurface);
+}
+
+TEST_F(FlSubsurfaceTest, Presented) {
+  g_autoptr(FlSubsurface) subsurface = CreateSubsurface();
+  ASSERT_NE(subsurface, nullptr);
+  Presented presented = {};
+  g_signal_connect(subsurface, "presented", G_CALLBACK(presented_cb),
+                   &presented);
+
+  fl_subsurface_request_presentation_time(subsurface);
+
+  // The seconds don't fit in 32 bits, so are sent in two halves.
+  uint64_t time_ns = ((G_GUINT64_CONSTANT(1) << 33) + 5) * 1000000000 + 123;
+  EXPECT_CALL(wayland,
+              DestroyObject(::testing::StrEq("wp_presentation_feedback")))
+      .RetiresOnSaturation();
+  fl_mock_wayland_send_presented(time_ns, 6944444,
+                                 WP_PRESENTATION_FEEDBACK_KIND_VSYNC |
+                                     WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK);
+
+  EXPECT_EQ(presented.count, 1);
+  EXPECT_EQ(presented.time_ns, static_cast<gint64>(time_ns));
+  EXPECT_EQ(presented.frame_interval_ns, 6944444);
+
+  EXPECT_CALL(wayland,
+              CreateObject(::testing::StrEq("wp_presentation_feedback")));
+  fl_subsurface_request_presentation_time(subsurface);
+}
+
+// Times of commits that weren't shown on a vblank can't be used to predict
+// vblanks.
+TEST_F(FlSubsurfaceTest, PresentedWithoutVsync) {
+  g_autoptr(FlSubsurface) subsurface = CreateSubsurface();
+  ASSERT_NE(subsurface, nullptr);
+  Presented presented = {};
+  g_signal_connect(subsurface, "presented", G_CALLBACK(presented_cb),
+                   &presented);
+
+  fl_subsurface_request_presentation_time(subsurface);
+
+  EXPECT_CALL(wayland,
+              DestroyObject(::testing::StrEq("wp_presentation_feedback")))
+      .RetiresOnSaturation();
+  fl_mock_wayland_send_presented(1000000000, 6944444, 0);
+
+  EXPECT_EQ(presented.count, 0);
+}
+
+TEST_F(FlSubsurfaceTest, Discarded) {
+  g_autoptr(FlSubsurface) subsurface = CreateSubsurface();
+  ASSERT_NE(subsurface, nullptr);
+  Presented presented = {};
+  g_signal_connect(subsurface, "presented", G_CALLBACK(presented_cb),
+                   &presented);
+
+  fl_subsurface_request_presentation_time(subsurface);
+
+  EXPECT_CALL(wayland,
+              DestroyObject(::testing::StrEq("wp_presentation_feedback")))
+      .RetiresOnSaturation();
+  fl_mock_wayland_send_discarded();
+
+  EXPECT_EQ(presented.count, 0);
+
+  EXPECT_CALL(wayland,
+              CreateObject(::testing::StrEq("wp_presentation_feedback")));
+  fl_subsurface_request_presentation_time(subsurface);
+}
+
+TEST_F(FlSubsurfaceTest, DestroyWithPendingPresentationTime) {
+  FlSubsurface* subsurface = CreateSubsurface();
+  ASSERT_NE(subsurface, nullptr);
+
+  fl_subsurface_request_presentation_time(subsurface);
+
+  EXPECT_CALL(wayland,
+              DestroyObject(::testing::StrEq("wp_presentation_feedback")));
 
   g_object_unref(subsurface);
 }

@@ -138,6 +138,20 @@ void fl_engine_notify_display_update(FlEngine* engine,
 void fl_engine_set_vsync_window(FlEngine* engine, GdkWindow* window);
 
 /**
+ * fl_engine_notify_vblank:
+ * @engine: an #FlEngine.
+ * @time_ns: when a frame was shown, on the monotonic clock.
+ * @frame_interval_ns: the time between vblanks, or zero if not known.
+ *
+ * Notifies the engine of the vblank a frame was shown on, so frames are started
+ * in time with the monitor. Used on displays that only report the vblanks
+ * frames are shown on, e.g. Wayland.
+ */
+void fl_engine_notify_vblank(FlEngine* engine,
+                             gint64 time_ns,
+                             gint64 frame_interval_ns);
+
+/**
  * fl_engine_set_implicit_view:
  * @engine: an #FlEngine.
  * @renderable: the object that will render the implicit view.

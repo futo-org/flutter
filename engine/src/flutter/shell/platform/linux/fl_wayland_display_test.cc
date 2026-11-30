@@ -83,3 +83,65 @@ TEST_F(FlWaylandDisplayTest, CreateSubsurface) {
 
   fl_mock_wayland_free_surface(parent_surface);
 }
+
+// Presentation times are requested with the wp_presentation global.
+TEST_F(FlWaylandDisplayTest, PresentationTime) {
+  g_autoptr(FlWaylandDisplay) display =
+      fl_wayland_display_open(fl_mock_wayland_get_display());
+  ASSERT_NE(display, nullptr);
+  struct wl_surface* parent_surface = fl_mock_wayland_get_surface();
+  g_autoptr(FlSubsurface) subsurface =
+      fl_wayland_display_create_subsurface(display, parent_surface);
+
+  EXPECT_CALL(wayland,
+              CreateObject(::testing::StrEq("wp_presentation_feedback")));
+
+  fl_subsurface_request_presentation_time(subsurface);
+
+  g_clear_object(&subsurface);
+  fl_mock_wayland_free_surface(parent_surface);
+}
+
+TEST_F(FlWaylandDisplayTest, PresentationTimeNotSupported) {
+  wayland.has_presentation = false;
+
+  g_autoptr(FlWaylandDisplay) display =
+      fl_wayland_display_open(fl_mock_wayland_get_display());
+  ASSERT_NE(display, nullptr);
+  EXPECT_FALSE(HasReceivedLogLevel(G_LOG_LEVEL_WARNING));
+  struct wl_surface* parent_surface = fl_mock_wayland_get_surface();
+  g_autoptr(FlSubsurface) subsurface =
+      fl_wayland_display_create_subsurface(display, parent_surface);
+
+  EXPECT_CALL(wayland,
+              CreateObject(::testing::StrEq("wp_presentation_feedback")))
+      .Times(0);
+
+  fl_subsurface_request_presentation_time(subsurface);
+
+  g_clear_object(&subsurface);
+  fl_mock_wayland_free_surface(parent_surface);
+}
+
+// Presentation times have to be on the monotonic clock to time frames with.
+TEST_F(FlWaylandDisplayTest, PresentationTimeOnOtherClock) {
+  wayland.presentation_clock = CLOCK_REALTIME;
+
+  EXPECT_CALL(wayland, DestroyObject(::testing::StrEq("wp_presentation")));
+
+  g_autoptr(FlWaylandDisplay) display =
+      fl_wayland_display_open(fl_mock_wayland_get_display());
+  ASSERT_NE(display, nullptr);
+  struct wl_surface* parent_surface = fl_mock_wayland_get_surface();
+  g_autoptr(FlSubsurface) subsurface =
+      fl_wayland_display_create_subsurface(display, parent_surface);
+
+  EXPECT_CALL(wayland,
+              CreateObject(::testing::StrEq("wp_presentation_feedback")))
+      .Times(0);
+
+  fl_subsurface_request_presentation_time(subsurface);
+
+  g_clear_object(&subsurface);
+  fl_mock_wayland_free_surface(parent_surface);
+}

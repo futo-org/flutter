@@ -1,0 +1,46 @@
+# Copyright 2013 The Flutter Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Generates the client code for the Wayland protocol in [protocol].xml.
+template("wayland_protocol") {
+  generate_target_name = "${target_name}_generate"
+  header = "$target_gen_dir/${invoker.protocol}-client-protocol.h"
+  code = "$target_gen_dir/${invoker.protocol}-protocol.c"
+
+  action(generate_target_name) {
+    script = "wayland_scanner.py"
+    sources = [ "${invoker.protocol}.xml" ]
+    outputs = [
+      header,
+      code,
+    ]
+    args = [
+      "--protocol",
+      rebase_path(sources[0], root_build_dir),
+      "--header",
+      rebase_path(header, root_build_dir),
+      "--code",
+      rebase_path(code, root_build_dir),
+    ]
+  }
+
+  source_set(target_name) {
+    sources = [
+      code,
+      header,
+    ]
+    configs += [ "//flutter/shell/platform/linux/config:wayland_client" ]
+    deps = [ ":$generate_target_name" ]
+  }
+}
+
+wayland_protocol("presentation_time") {
+  protocol = "presentation-time"
+}
+
+source_set("wayland_protocols") {
+  public = [ "wayland_protocols.h" ]
+  public_configs = [ "//flutter/shell/platform/linux/config:wayland_client" ]
+  public_deps = [ ":presentation_time" ]
+}

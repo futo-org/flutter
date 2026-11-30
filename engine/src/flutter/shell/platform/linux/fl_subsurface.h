@@ -10,6 +10,7 @@
 struct wl_compositor;
 struct wl_subcompositor;
 struct wl_surface;
+struct wp_presentation;
 
 G_BEGIN_DECLS
 
@@ -21,12 +22,17 @@ G_DECLARE_FINAL_TYPE(FlSubsurface, fl_subsurface, FL, SUBSURFACE, GObject)
  * #FlSubsurface manages a Wayland subsurface attached to another Wayland
  * surface. It is used to render Flutter content directly to a Wayland surface,
  * independently of the GTK widget hierarchy.
+ *
+ * The #FlSubsurface::presented signal is emitted on the GTK thread when a
+ * commit requested with fl_subsurface_request_presentation_time() is shown.
  */
 
 /**
  * fl_subsurface_new:
  * @compositor: the Wayland compositor to create the surface with.
  * @subcompositor: the Wayland subcompositor to create the subsurface with.
+ * @presentation: (allow-none): the Wayland presentation-time global, reporting
+ * times on the monotonic clock.
  * @parent_surface: the Wayland surface to attach the subsurface to.
  *
  * Creates a new Wayland subsurface on @parent_surface.
@@ -35,6 +41,7 @@ G_DECLARE_FINAL_TYPE(FlSubsurface, fl_subsurface, FL, SUBSURFACE, GObject)
  */
 FlSubsurface* fl_subsurface_new(struct wl_compositor* compositor,
                                 struct wl_subcompositor* subcompositor,
+                                struct wp_presentation* presentation,
                                 struct wl_surface* parent_surface);
 
 /**
@@ -56,6 +63,17 @@ struct wl_surface* fl_subsurface_get_surface(FlSubsurface* subsurface);
  * Moves the subsurface to the given position relative to the parent surface.
  */
 void fl_subsurface_set_position(FlSubsurface* subsurface, gint x, gint y);
+
+/**
+ * fl_subsurface_request_presentation_time:
+ * @subsurface: an #FlSubsurface.
+ *
+ * Requests the #FlSubsurface::presented signal to be emitted when the next
+ * commit of the surface is shown on a vblank. Does nothing while a request is
+ * pending, or if the compositor doesn't report presentation times. May be
+ * called from any thread.
+ */
+void fl_subsurface_request_presentation_time(FlSubsurface* subsurface);
 
 G_END_DECLS
 

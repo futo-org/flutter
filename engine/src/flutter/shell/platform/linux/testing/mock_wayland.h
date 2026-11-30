@@ -5,6 +5,8 @@
 #ifndef FLUTTER_SHELL_PLATFORM_LINUX_TESTING_MOCK_WAYLAND_H_
 #define FLUTTER_SHELL_PLATFORM_LINUX_TESTING_MOCK_WAYLAND_H_
 
+#include <time.h>
+
 #include <cstdint>
 
 #include "gmock/gmock.h"
@@ -47,6 +49,12 @@ class MockWayland {
   bool has_compositor = true;
   bool has_subcompositor = true;
 
+  // Set to false to make the compositor not advertise wp_presentation.
+  bool has_presentation = true;
+
+  // The clock wp_presentation reports times on.
+  uint32_t presentation_clock = CLOCK_MONOTONIC;
+
   // Set to true to make wl_egl_window_create() fail.
   bool egl_window_create_fails = false;
 };
@@ -59,6 +67,16 @@ struct wl_surface* fl_mock_wayland_get_surface();
 
 // Releases a surface returned by fl_mock_wayland_get_surface().
 void fl_mock_wayland_free_surface(struct wl_surface* surface);
+
+// Sends wp_presentation_feedback.presented to the feedback objects that have
+// not been sent an event yet.
+void fl_mock_wayland_send_presented(uint64_t time_ns,
+                                    uint32_t refresh_ns,
+                                    uint32_t flags);
+
+// Sends wp_presentation_feedback.discarded to the feedback objects that have
+// not been sent an event yet.
+void fl_mock_wayland_send_discarded();
 
 }  // namespace testing
 }  // namespace flutter

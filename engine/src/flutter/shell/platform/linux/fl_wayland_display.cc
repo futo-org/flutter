@@ -5,7 +5,10 @@
 #include "flutter/shell/platform/linux/fl_wayland_display.h"
 
 #include <gdk/gdkwayland.h>
+#include <time.h>
 #include <wayland-client.h>
+
+#include "flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h"
 
 // Key used to attach the #FlWaylandDisplay to the #GdkDisplay it was created
 // for, so the Wayland globals are only bound once per display.
@@ -17,9 +20,23 @@ struct _FlWaylandDisplay {
   // Wayland globals used to create subsurfaces.
   struct wl_compositor* compositor;
   struct wl_subcompositor* subcompositor;
+
+  struct wp_presentation* presentation;
+  gboolean presentation_clock_is_monotonic;
 };
 
 G_DEFINE_TYPE(FlWaylandDisplay, fl_wayland_display, G_TYPE_OBJECT)
+
+static void presentation_clock_id(void* data,
+                                  struct wp_presentation* presentation,
+                                  uint32_t clock_id) {
+  FlWaylandDisplay* self = FL_WAYLAND_DISPLAY(data);
+  self->presentation_clock_is_monotonic = clock_id == CLOCK_MONOTONIC;
+}
+
+static const struct wp_presentation_listener kPresentationListener = {
+    .clock_id = presentation_clock_id,
+};
 
 // Wayland registry handling.
 static void registry_global(void* data,
@@ -34,6 +51,11 @@ static void registry_global(void* data,
   } else if (g_strcmp0(interface, wl_subcompositor_interface.name) == 0) {
     self->subcompositor = static_cast<struct wl_subcompositor*>(
         wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
+  } else if (g_strcmp0(interface, wp_presentation_interface.name) == 0) {
+    self->presentation = static_cast<struct wp_presentation*>(
+        wl_registry_bind(registry, name, &wp_presentation_interface, 1));
+    wp_presentation_add_listener(self->presentation, &kPresentationListener,
+                                 self);
   }
 }
 
@@ -55,12 +77,22 @@ static gboolean bind_globals(FlWaylandDisplay* self,
   wl_display_roundtrip(display);
   wl_registry_destroy(registry);
 
+  // Presentation times are compared to the monotonic clock, so they can only be
+  // used if they are on it. The clock is sent once wp_presentation is bound.
+  if (self->presentation != nullptr) {
+    wl_display_roundtrip(display);
+    if (!self->presentation_clock_is_monotonic) {
+      g_clear_pointer(&self->presentation, wp_presentation_destroy);
+    }
+  }
+
   return self->compositor != nullptr && self->subcompositor != nullptr;
 }
 
 static void fl_wayland_display_dispose(GObject* object) {
   FlWaylandDisplay* self = FL_WAYLAND_DISPLAY(object);
 
+  g_clear_pointer(&self->presentation, wp_presentation_destroy);
   g_clear_pointer(&self->subcompositor, wl_subcompositor_destroy);
   g_clear_pointer(&self->compositor, wl_compositor_destroy);
 
@@ -115,5 +147,5 @@ FlSubsurface* fl_wayland_display_create_subsurface(
   g_return_val_if_fail(FL_IS_WAYLAND_DISPLAY(self), nullptr);
 
   return fl_subsurface_new(self->compositor, self->subcompositor,
-                           parent_surface);
+                           self->presentation, parent_surface);
 }

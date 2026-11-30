@@ -131,6 +131,12 @@ static void update_subsurface_position(FlViewRendererSubsurface* self) {
   fl_subsurface_set_position(self->subsurface, x, y);
 }
 
+static void subsurface_presented_cb(FlViewRendererSubsurface* self,
+                                    gint64 time_ns,
+                                    gint64 frame_interval_ns) {
+  fl_engine_notify_vblank(self->engine, time_ns, frame_interval_ns);
+}
+
 // Make a subsurface on @parent_surface and an EGL context that presents frames
 // to it. Must be called with the frame mutex held, as the raster thread
 // presents to these objects.
@@ -146,6 +152,9 @@ static void create_subsurface(FlViewRendererSubsurface* self,
 
   self->subsurface =
       fl_wayland_display_create_subsurface(wayland_display, parent_surface);
+  g_signal_connect_object(self->subsurface, "presented",
+                          G_CALLBACK(subsurface_presented_cb), self,
+                          G_CONNECT_SWAPPED);
   update_subsurface_position(self);
 
   GtkAllocation allocation;
@@ -415,6 +424,7 @@ static void fl_view_renderer_subsurface_present_layers(
   // context. This reads the engine's frame texture directly, as the subsurface
   // context shares resources with the engine.
   if (width > 0 && height > 0) {
+    fl_subsurface_request_presentation_time(self->subsurface);
     fl_subsurface_egl_present(self->egl,
                               fl_framebuffer_get_texture_id(self->framebuffer),
                               width, height, fence);
