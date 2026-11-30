@@ -109,6 +109,45 @@ TEST(FlVsyncTest, WaitOnVblank) {
   EXPECT_EQ(completed.start, vblank + kHourNanoseconds);
 }
 
+// Moving the timer to an earlier phase doesn't start a frame before one that
+// was already started.
+TEST(FlVsyncTest, FrameStartsDontGoBackwards) {
+  Completed completed = {};
+  g_autoptr(FlVsync) vsync = fl_vsync_new(vsync_cb, &completed);
+
+  gint64 vblank = get_time_ns();
+  fl_vsync_notify_vblank(vsync, vblank + kHourNanoseconds, kHourNanoseconds);
+  fl_vsync_wait(vsync, 1);
+  gint64 first_start = completed.start;
+  gint64 first_target = completed.target;
+  EXPECT_EQ(first_start, vblank + kHourNanoseconds);
+
+  fl_vsync_notify_vblank(vsync, vblank, kHourNanoseconds / 2);
+  fl_vsync_wait(vsync, 2);
+  EXPECT_EQ(completed.start, first_start);
+  EXPECT_EQ(completed.target, first_target);
+}
+
+// A shorter frame interval, e.g. once the refresh rate of the monitor is known,
+// doesn't give a frame a target time before that of the previous frame.
+TEST(FlVsyncTest, FrameTargetsDontGoBackwards) {
+  Completed completed = {};
+  g_autoptr(FlVsync) vsync = fl_vsync_new(vsync_cb, &completed);
+
+  gint64 now = get_time_ns();
+  fl_vsync_notify_vblank(vsync, now - kHourNanoseconds / 2, kHourNanoseconds);
+  fl_vsync_wait(vsync, 1);
+  EXPECT_EQ(completed.start, now + kHourNanoseconds / 2);
+  gint64 first_target = completed.target;
+  EXPECT_EQ(first_target, now + 3 * kHourNanoseconds / 2);
+
+  fl_vsync_notify_vblank(vsync, now + 6 * kHourNanoseconds / 10,
+                         7 * kHourNanoseconds / 10);
+  fl_vsync_wait(vsync, 2);
+  EXPECT_EQ(completed.start, now + 6 * kHourNanoseconds / 10);
+  EXPECT_EQ(completed.target, first_target);
+}
+
 TEST(FlVsyncTest, WaitAfterStop) {
   Completed completed = {};
   g_autoptr(FlVsync) vsync = fl_vsync_new(vsync_cb, &completed);

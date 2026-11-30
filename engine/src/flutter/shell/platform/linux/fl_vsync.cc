@@ -15,12 +15,33 @@ typedef struct {
   GMutex mutex;
   gint64 vblank_time_ns;
   gint64 frame_interval_ns;
+  gint64 last_frame_start_time_ns;
+  gint64 last_frame_target_time_ns;
 } FlVsyncPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE(FlVsync, fl_vsync, G_TYPE_OBJECT)
 
 static gint64 get_time_ns() {
   return g_get_monotonic_time() * 1000;
+}
+
+// Aligning the timer to a vblank or a new refresh rate can move the next vblank
+// before the start or target time of a frame that has already been given out.
+static void start_frame(FlVsyncPrivate* priv,
+                        intptr_t baton,
+                        gint64 frame_start_time_ns,
+                        gint64 frame_interval_ns) {
+  g_mutex_lock(&priv->mutex);
+  frame_start_time_ns =
+      MAX(frame_start_time_ns, priv->last_frame_start_time_ns);
+  gint64 frame_target_time_ns = MAX(frame_start_time_ns + frame_interval_ns,
+                                    priv->last_frame_target_time_ns);
+  priv->last_frame_start_time_ns = frame_start_time_ns;
+  priv->last_frame_target_time_ns = frame_target_time_ns;
+  g_mutex_unlock(&priv->mutex);
+
+  priv->callback(baton, frame_start_time_ns, frame_target_time_ns,
+                 priv->callback_data);
 }
 
 static void fl_vsync_real_set_window(FlVsync* self, GdkWindow* window) {
@@ -147,9 +168,8 @@ void fl_vsync_complete(FlVsync* self,
   FlVsyncPrivate* priv =
       static_cast<FlVsyncPrivate*>(fl_vsync_get_instance_private(self));
 
-  gint64 frame_interval_ns = fl_vsync_get_frame_interval(self);
-  priv->callback(baton, frame_start_time_ns,
-                 frame_start_time_ns + frame_interval_ns, priv->callback_data);
+  start_frame(priv, baton, frame_start_time_ns,
+              fl_vsync_get_frame_interval(self));
 }
 
 void fl_vsync_complete_on_timer(FlVsync* self, intptr_t baton) {
@@ -167,6 +187,6 @@ void fl_vsync_complete_on_timer(FlVsync* self, intptr_t baton) {
   if (frames * frame_interval_ns > elapsed_ns) {
     frames--;
   }
-  gint64 start = vblank_time_ns + (frames + 1) * frame_interval_ns;
-  priv->callback(baton, start, start + frame_interval_ns, priv->callback_data);
+  start_frame(priv, baton, vblank_time_ns + (frames + 1) * frame_interval_ns,
+              frame_interval_ns);
 }
