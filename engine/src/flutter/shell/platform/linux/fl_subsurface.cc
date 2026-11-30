@@ -114,7 +114,6 @@ FlSubsurface* fl_subsurface_new(struct wl_compositor* compositor,
   self->surface = wl_compositor_create_surface(compositor);
   self->subsurface = wl_subcompositor_get_subsurface(
       subcompositor, self->surface, parent_surface);
-  wl_subsurface_set_sync(self->subsurface);
   self->presentation = presentation;
 
   // Give the subsurface an empty input region so pointer, touch and keyboard
@@ -152,4 +151,14 @@ void fl_subsurface_request_presentation_time(FlSubsurface* self) {
                                           self);
   }
   g_mutex_unlock(&self->feedback_mutex);
+}
+
+void fl_subsurface_set_sync(FlSubsurface* self) {
+  g_return_if_fail(FL_IS_SUBSURFACE(self));
+  wl_subsurface_set_sync(self->subsurface);
+}
+
+void fl_subsurface_set_desync(FlSubsurface* self) {
+  g_return_if_fail(FL_IS_SUBSURFACE(self));
+  wl_subsurface_set_desync(self->subsurface);
 }
