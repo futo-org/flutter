@@ -28,6 +28,7 @@ typedef struct {
 
   uint32_t serial;
   unsigned int request_sequence;
+  gint64 request_time_ns;
   uint32_t last_serial;
 
   uint64_t last_ust;
@@ -70,15 +71,22 @@ static gint64 get_vblank_timeout_ns(FlX11Vsync* self) {
   return kVblankTimeoutFrames * fl_vsync_get_frame_interval(FL_VSYNC(self));
 }
 
-static void fall_back_to_timer(FlX11Vsync* self) {
+static void complete_pending_on_timer(FlX11Vsync* self) {
   g_mutex_lock(&self->shared.mutex);
-  self->shared.use_present = FALSE;
   intptr_t baton = take_baton(&self->shared);
   g_mutex_unlock(&self->shared.mutex);
 
   if (baton != 0) {
     fl_vsync_complete_on_timer(FL_VSYNC(self), baton);
   }
+}
+
+static void fall_back_to_timer(FlX11Vsync* self) {
+  g_mutex_lock(&self->shared.mutex);
+  self->shared.use_present = FALSE;
+  g_mutex_unlock(&self->shared.mutex);
+
+  complete_pending_on_timer(self);
 }
 
 static void wake(FlX11Vsync* self) {
@@ -112,6 +120,7 @@ static void request_vblank(PresentConnection* present) {
     present->last_serial++;
   }
   present->serial = present->last_serial;
+  present->request_time_ns = get_time_ns();
   present->request_sequence =
       xcb_present_notify_msc(present->connection, present->window,
                              present->serial, 0, 1, 0)
@@ -136,6 +145,14 @@ static void handle_complete_notify(FlX11Vsync* self,
     return;
   }
 
+  // XWayland reports the last vblank again straight away for windows that
+  // aren't being presented to.
+  gint64 time_ns = event->ust * 1000;
+  if (time_ns < present->request_time_ns) {
+    complete_pending_on_timer(self);
+    return;
+  }
+
   gint64 frame_interval_ns = 0;
   if (present->last_msc != 0 && event->msc > present->last_msc) {
     frame_interval_ns = (event->ust - present->last_ust) * 1000 /
@@ -144,7 +161,6 @@ static void handle_complete_notify(FlX11Vsync* self,
   present->last_ust = event->ust;
   present->last_msc = event->msc;
 
-  gint64 time_ns = event->ust * 1000;
   fl_vsync_notify_vblank(FL_VSYNC(self), time_ns, frame_interval_ns);
 
   g_mutex_lock(&self->shared.mutex);

@@ -105,6 +105,14 @@ TEST_F(FlX11VsyncTest, FramesAdvance) {
   ASSERT_TRUE(WaitForCompleted(1));
   uint64_t first_start = last_start;
 
+  // The engine only waits for the next frame once the previous one has
+  // started.
+  gint64 delay_us =
+      static_cast<gint64>(first_start / 1000) - g_get_monotonic_time();
+  if (delay_us > 0) {
+    g_usleep(delay_us);
+  }
+
   fl_vsync_wait(FL_VSYNC(vsync), 2);
   ASSERT_TRUE(WaitForCompleted(2));
   EXPECT_EQ(last_baton, 2);
