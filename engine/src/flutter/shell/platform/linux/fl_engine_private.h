@@ -152,6 +152,18 @@ void fl_engine_notify_vblank(FlEngine* engine,
                              gint64 frame_interval_ns);
 
 /**
+ * fl_engine_get_frame_interval:
+ * @engine: an #FlEngine.
+ *
+ * Gets the time between frames, which is the refresh interval of the monitor
+ * the engine renders to.
+ *
+ * Returns: the time between frames in nanoseconds, or zero if the engine is not
+ * running.
+ */
+gint64 fl_engine_get_frame_interval(FlEngine* engine);
+
+/**
  * fl_engine_set_implicit_view:
  * @engine: an #FlEngine.
  * @renderable: the object that will render the implicit view.

@@ -7,6 +7,14 @@
 #include "flutter/shell/platform/linux/fl_engine_private.h"
 
 static constexpr int kMicrosecondsPerMillisecond = 1000;
+static constexpr int kNanosecondsPerMicrosecond = 1000;
+
+typedef struct {
+  guint timeout_id;
+  gint64 last_send_time_us;
+  gboolean pending;
+  guint pending_event_time;
+} MotionThrottle;
 
 struct _FlPointerManager {
   GObject parent_instance;
@@ -34,6 +42,8 @@ struct _FlPointerManager {
   gdouble last_y;
   gdouble last_rotation;
   gdouble last_pressure;
+
+  MotionThrottle motion;
 };
 
 G_DEFINE_TYPE(FlPointerManager, fl_pointer_manager, G_TYPE_OBJECT);
@@ -142,9 +152,34 @@ static void ensure_pointer_added(FlPointerManager* self,
       y, device_kind, 0, 0, self->button_state, rotation, pressure);
 }
 
+static void send_motion(FlPointerManager* self, guint event_time) {
+  self->motion.last_send_time_us = g_get_monotonic_time();
+
+  g_autoptr(FlEngine) engine = FL_ENGINE(g_weak_ref_get(&self->engine));
+  if (engine == nullptr) {
+    return;
+  }
+
+  fl_engine_send_mouse_pointer_event(
+      engine, self->view_id, self->button_state != 0 ? kMove : kHover,
+      event_time * kMicrosecondsPerMillisecond, self->last_x, self->last_y,
+      self->last_device_kind, 0, 0, self->button_state, self->last_rotation,
+      self->last_pressure);
+}
+
+static gboolean motion_timeout_cb(gpointer user_data) {
+  FlPointerManager* self = FL_POINTER_MANAGER(user_data);
+
+  self->motion.timeout_id = 0;
+  fl_pointer_manager_flush_motion(self);
+
+  return G_SOURCE_REMOVE;
+}
+
 static void fl_pointer_manager_dispose(GObject* object) {
   FlPointerManager* self = FL_POINTER_MANAGER(object);
 
+  g_clear_handle_id(&self->motion.timeout_id, g_source_remove);
   g_weak_ref_clear(&self->engine);
 
   G_OBJECT_CLASS(fl_pointer_manager_parent_class)->dispose(object);
@@ -185,6 +220,7 @@ gboolean fl_pointer_manager_handle_button_press(
     return FALSE;
   }
 
+  fl_pointer_manager_flush_motion(self);
   ensure_pointer_added(self, event_time, device_kind, x, y, rotation, pressure);
 
   // GDK never sends two presses of the same button without a release in
@@ -229,6 +265,7 @@ gboolean fl_pointer_manager_handle_button_release(
     return FALSE;
   }
 
+  fl_pointer_manager_flush_motion(self);
   record_pointer_state(self, device_kind, x, y, rotation, pressure);
 
   // Drop the event if Flutter already thinks the button is up.
@@ -269,12 +306,40 @@ gboolean fl_pointer_manager_handle_motion(FlPointerManager* self,
 
   ensure_pointer_added(self, event_time, device_kind, x, y, rotation, pressure);
 
-  fl_engine_send_mouse_pointer_event(
-      engine, self->view_id, self->button_state != 0 ? kMove : kHover,
-      event_time * kMicrosecondsPerMillisecond, x, y, device_kind, 0, 0,
-      self->button_state, rotation, pressure);
+  // Mice can report a thousand or more positions a second, far more than can be
+  // shown, and each one costs Flutter a hit test. Positions that come within a
+  // frame of the last one sent are held back and only the latest is sent.
+  if (self->motion.timeout_id == 0) {
+    gint64 interval_us =
+        fl_engine_get_frame_interval(engine) / kNanosecondsPerMicrosecond;
+    gint64 next_send_time_us = self->motion.last_send_time_us + interval_us;
+    gint64 now_us = g_get_monotonic_time();
+    if (now_us >= next_send_time_us) {
+      send_motion(self, event_time);
+      return TRUE;
+    }
+
+    self->motion.timeout_id = g_timeout_add(
+        (next_send_time_us - now_us + kMicrosecondsPerMillisecond - 1) /
+            kMicrosecondsPerMillisecond,
+        motion_timeout_cb, self);
+  }
+  self->motion.pending = TRUE;
+  self->motion.pending_event_time = event_time;
 
   return TRUE;
+}
+
+void fl_pointer_manager_flush_motion(FlPointerManager* self) {
+  g_return_if_fail(FL_IS_POINTER_MANAGER(self));
+
+  g_clear_handle_id(&self->motion.timeout_id, g_source_remove);
+  if (!self->motion.pending) {
+    return;
+  }
+  self->motion.pending = FALSE;
+
+  send_motion(self, self->motion.pending_event_time);
 }
 
 gboolean fl_pointer_manager_handle_enter(FlPointerManager* self,
@@ -292,6 +357,7 @@ gboolean fl_pointer_manager_handle_enter(FlPointerManager* self,
     return FALSE;
   }
 
+  fl_pointer_manager_flush_motion(self);
   ensure_pointer_added(self, event_time, device_kind, x, y, rotation, pressure);
 
   // The window system takes the pointer for interactive moves and resizes, and
@@ -317,6 +383,8 @@ gboolean fl_pointer_manager_handle_leave(FlPointerManager* self,
   if (engine == nullptr) {
     return FALSE;
   }
+
+  fl_pointer_manager_flush_motion(self);
 
   if (!self->pointer_inside) {
     return TRUE;
@@ -345,6 +413,8 @@ gboolean fl_pointer_manager_handle_leave(FlPointerManager* self,
 gboolean fl_pointer_manager_cancel_input(FlPointerManager* self,
                                          guint event_time) {
   g_return_val_if_fail(FL_IS_POINTER_MANAGER(self), FALSE);
+
+  fl_pointer_manager_flush_motion(self);
 
   // Nothing to do if no buttons are pressed.
   if (self->button_state == 0) {

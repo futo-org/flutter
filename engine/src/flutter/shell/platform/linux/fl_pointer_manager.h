@@ -95,6 +95,16 @@ gboolean fl_pointer_manager_handle_motion(FlPointerManager* manager,
                                           gdouble pressure);
 
 /**
+ * fl_pointer_manager_flush_motion:
+ * @manager: an #FlPointerManager.
+ *
+ * Motion events are sent at most once per frame, with the latest position. This
+ * sends a motion event that is waiting for the next frame now, so it comes
+ * before an event sent outside of the #FlPointerManager, e.g. a scroll event.
+ */
+void fl_pointer_manager_flush_motion(FlPointerManager* manager);
+
+/**
  * fl_pointer_manager_handle_enter:
  * @manager: an #FlPointerManager.
  * @event_time: event time in milliseconds.

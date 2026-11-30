@@ -1016,6 +1016,12 @@ void fl_engine_notify_vblank(FlEngine* self,
   }
 }
 
+gint64 fl_engine_get_frame_interval(FlEngine* self) {
+  g_return_val_if_fail(FL_IS_ENGINE(self), 0);
+
+  return self->vsync != nullptr ? fl_vsync_get_frame_interval(self->vsync) : 0;
+}
+
 void fl_engine_set_implicit_view(FlEngine* self, FlRenderable* renderable) {
   set_renderable(self, flutter::kFlutterImplicitViewId, renderable);
 }

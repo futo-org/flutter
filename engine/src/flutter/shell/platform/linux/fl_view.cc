@@ -416,6 +416,7 @@ static gboolean scroll_event_cb(FlView* self, GdkEventScroll* event) {
   // TODO(robert-ancell): Update to use GtkEventControllerScroll when we can
   // depend on GTK 3.24.
 
+  fl_pointer_manager_flush_motion(self->pointer_manager);
   fl_scrolling_manager_handle_scroll_event(
       self->scrolling_manager, event,
       gtk_widget_get_scale_factor(GTK_WIDGET(self)));

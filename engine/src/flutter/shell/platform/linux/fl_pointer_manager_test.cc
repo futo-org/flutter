@@ -957,27 +957,130 @@ TEST_F(FlPointerManagerTest, Motion) {
   fl_pointer_manager_handle_motion(
       manager, 1236, kFlutterPointerDeviceKindMouse, 5.0, 6.0, 0, 0);
 
-  EXPECT_EQ(pointer_events.size(), 4u);
+  // The motions after the first come within a frame of it, so are held back.
+  EXPECT_EQ(pointer_events.size(), 2u);
+  fl_pointer_manager_flush_motion(manager);
+  EXPECT_EQ(pointer_events.size(), 3u);
 
   // Ignore first synthetic enter event
+  EXPECT_EQ(pointer_events[1].phase, kHover);
   EXPECT_EQ(pointer_events[1].timestamp, 1234000u);
   EXPECT_EQ(pointer_events[1].x, 1.0);
   EXPECT_EQ(pointer_events[1].y, 2.0);
   EXPECT_EQ(pointer_events[1].device_kind, kFlutterPointerDeviceKindMouse);
   EXPECT_EQ(pointer_events[1].buttons, 0);
   EXPECT_EQ(pointer_events[1].view_id, 42);
-  EXPECT_EQ(pointer_events[2].timestamp, 1235000u);
-  EXPECT_EQ(pointer_events[2].x, 3.0);
-  EXPECT_EQ(pointer_events[2].y, 4.0);
+  EXPECT_EQ(pointer_events[2].phase, kHover);
+  EXPECT_EQ(pointer_events[2].timestamp, 1236000u);
+  EXPECT_EQ(pointer_events[2].x, 5.0);
+  EXPECT_EQ(pointer_events[2].y, 6.0);
   EXPECT_EQ(pointer_events[2].device_kind, kFlutterPointerDeviceKindMouse);
   EXPECT_EQ(pointer_events[2].buttons, 0);
   EXPECT_EQ(pointer_events[2].view_id, 42);
-  EXPECT_EQ(pointer_events[3].timestamp, 1236000u);
+}
+
+// A motion that is held back is sent once a frame has passed.
+TEST_F(FlPointerManagerTest, HeldBackMotionSentAfterFrame) {
+  StartEngine();
+
+  std::vector<FlutterPointerEvent> pointer_events;
+  fl_engine_get_embedder_api(engine)->SendPointerEvent = MOCK_ENGINE_PROC(
+      SendPointerEvent,
+      ([&pointer_events](auto engine, const FlutterPointerEvent* events,
+                         size_t events_count) {
+        for (size_t i = 0; i < events_count; i++) {
+          pointer_events.push_back(events[i]);
+        }
+
+        return kSuccess;
+      }));
+
+  g_autoptr(FlPointerManager) manager = fl_pointer_manager_new(42, engine);
+  fl_pointer_manager_handle_motion(
+      manager, 1234, kFlutterPointerDeviceKindMouse, 1.0, 2.0, 0, 0);
+  fl_pointer_manager_handle_motion(
+      manager, 1235, kFlutterPointerDeviceKindMouse, 3.0, 4.0, 0, 0);
+  EXPECT_EQ(pointer_events.size(), 2u);
+
+  gint64 end_time = g_get_monotonic_time() + G_USEC_PER_SEC;
+  while (pointer_events.size() < 3 && g_get_monotonic_time() < end_time) {
+    if (!g_main_context_iteration(nullptr, FALSE)) {
+      g_usleep(1000);
+    }
+  }
+
+  ASSERT_EQ(pointer_events.size(), 3u);
+  EXPECT_EQ(pointer_events[2].timestamp, 1235000u);
+  EXPECT_EQ(pointer_events[2].x, 3.0);
+  EXPECT_EQ(pointer_events[2].y, 4.0);
+}
+
+// A held back motion is sent before other events, so they stay in order.
+TEST_F(FlPointerManagerTest, HeldBackMotionSentBeforeButton) {
+  StartEngine();
+
+  std::vector<FlutterPointerEvent> pointer_events;
+  fl_engine_get_embedder_api(engine)->SendPointerEvent = MOCK_ENGINE_PROC(
+      SendPointerEvent,
+      ([&pointer_events](auto engine, const FlutterPointerEvent* events,
+                         size_t events_count) {
+        for (size_t i = 0; i < events_count; i++) {
+          pointer_events.push_back(events[i]);
+        }
+
+        return kSuccess;
+      }));
+
+  g_autoptr(FlPointerManager) manager = fl_pointer_manager_new(42, engine);
+  fl_pointer_manager_handle_motion(
+      manager, 1234, kFlutterPointerDeviceKindMouse, 1.0, 2.0, 0, 0);
+  fl_pointer_manager_handle_motion(
+      manager, 1235, kFlutterPointerDeviceKindMouse, 3.0, 4.0, 0, 0);
+  fl_pointer_manager_handle_button_press(manager, 1236,
+                                         kFlutterPointerDeviceKindMouse, 5.0,
+                                         6.0, GDK_BUTTON_PRIMARY, 0, 0);
+
+  ASSERT_EQ(pointer_events.size(), 4u);
+  EXPECT_EQ(pointer_events[2].phase, kHover);
+  EXPECT_EQ(pointer_events[2].x, 3.0);
+  EXPECT_EQ(pointer_events[2].y, 4.0);
+  EXPECT_EQ(pointer_events[3].phase, kDown);
   EXPECT_EQ(pointer_events[3].x, 5.0);
   EXPECT_EQ(pointer_events[3].y, 6.0);
-  EXPECT_EQ(pointer_events[3].device_kind, kFlutterPointerDeviceKindMouse);
-  EXPECT_EQ(pointer_events[3].buttons, 0);
-  EXPECT_EQ(pointer_events[3].view_id, 42);
+
+  // The press flushed the motion, so there is nothing left to send.
+  fl_pointer_manager_flush_motion(manager);
+  EXPECT_EQ(pointer_events.size(), 4u);
+}
+
+TEST_F(FlPointerManagerTest, HeldBackMotionSentBeforeLeave) {
+  StartEngine();
+
+  std::vector<FlutterPointerEvent> pointer_events;
+  fl_engine_get_embedder_api(engine)->SendPointerEvent = MOCK_ENGINE_PROC(
+      SendPointerEvent,
+      ([&pointer_events](auto engine, const FlutterPointerEvent* events,
+                         size_t events_count) {
+        for (size_t i = 0; i < events_count; i++) {
+          pointer_events.push_back(events[i]);
+        }
+
+        return kSuccess;
+      }));
+
+  g_autoptr(FlPointerManager) manager = fl_pointer_manager_new(42, engine);
+  fl_pointer_manager_handle_motion(
+      manager, 1234, kFlutterPointerDeviceKindMouse, 1.0, 2.0, 0, 0);
+  fl_pointer_manager_handle_motion(
+      manager, 1235, kFlutterPointerDeviceKindMouse, 3.0, 4.0, 0, 0);
+  fl_pointer_manager_handle_leave(manager, 1236, kFlutterPointerDeviceKindMouse,
+                                  5.0, 6.0, 0, 0);
+
+  ASSERT_EQ(pointer_events.size(), 4u);
+  EXPECT_EQ(pointer_events[2].phase, kHover);
+  EXPECT_EQ(pointer_events[2].x, 3.0);
+  EXPECT_EQ(pointer_events[3].phase, kRemove);
+  EXPECT_EQ(pointer_events[3].x, 5.0);
 }
 
 TEST_F(FlPointerManagerTest, Drag) {
@@ -1008,6 +1111,7 @@ TEST_F(FlPointerManagerTest, Drag) {
                                            8.0, GDK_BUTTON_PRIMARY, 0, 0);
   fl_pointer_manager_handle_motion(
       manager, 1238, kFlutterPointerDeviceKindMouse, 9.0, 10.0, 0, 0);
+  fl_pointer_manager_flush_motion(manager);
 
   EXPECT_EQ(pointer_events.size(), 6u);
 
