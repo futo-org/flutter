@@ -62,7 +62,7 @@ runs:
       env:
         MODE: ${{ inputs.mode }}
         GH_TOKEN: ${{ inputs.github-token }}
-        HCLOUD_TOKEN: ${{ inputs.hcloud-token }}
+        FHS_HCLOUD_TOKEN: ${{ inputs.hcloud-token }}
         SERVER_TYPE: ${{ inputs.server-type }}
         IMAGE: ${{ inputs.image }}
         LOCATION: ${{ inputs.location }}
@@ -77,7 +77,7 @@ runs:
 
         hetzner() {
           curl -fsS --retry 5 --retry-all-errors --retry-delay 3 \
-            -H "Authorization: Bearer ${HCLOUD_TOKEN}" "$@"
+            -H "Authorization: Bearer ${FHS_HCLOUD_TOKEN}" "$@"
         }
 
         case "${MODE}" in
@@ -128,7 +128,7 @@ runs:
             while :; do
               RESP_FILE=$(mktemp)
               CODE=$(curl -sS --retry 3 --retry-delay 3 -o "${RESP_FILE}" -w '%{http_code}' \
-                -H "Authorization: Bearer ${HCLOUD_TOKEN}" \
+                -H "Authorization: Bearer ${FHS_HCLOUD_TOKEN}" \
                 -X POST -H "Content-Type: application/json" \
                 -d "${BODY}" "https://api.hetzner.cloud/v1/servers" || true)
               RESP=$(cat "${RESP_FILE}"); rm -f "${RESP_FILE}"
@@ -186,7 +186,7 @@ runs:
             fi
             echo "Deleting server ${ID}..."
             CODE=$(curl -sS --retry 3 --retry-delay 3 -o /dev/null -w '%{http_code}' \
-              -H "Authorization: Bearer ${HCLOUD_TOKEN}" \
+              -H "Authorization: Bearer ${FHS_HCLOUD_TOKEN}" \
               -X DELETE "https://api.hetzner.cloud/v1/servers/${ID}" || true)
             case "${CODE}" in
               2*)  echo "Deleted server ${ID} (HTTP ${CODE})." ;;

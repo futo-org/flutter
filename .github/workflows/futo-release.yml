@@ -4,7 +4,7 @@ name: FUTO Release
 # publishes Flutter SDKs for linux-x64 and linux-arm64 containing it on a GitHub
 # release, for use with mise.
 #
-# Required secrets: HCLOUD_TOKEN, FHS_CI_APP_PRIVATE_KEY. Required variable:
+# Required secrets: FHS_HCLOUD_TOKEN, FHS_CI_APP_PRIVATE_KEY. Required variable:
 # FHS_CI_APP_ID. The FHS CI app needs administration write access to this
 # repository to register the engine build runner.
 
@@ -81,7 +81,7 @@ jobs:
         with:
           mode: create
           github-token: ${{ steps.app-token.outputs.token }}
-          hcloud-token: ${{ secrets.HCLOUD_TOKEN }}
+          hcloud-token: ${{ secrets.FHS_HCLOUD_TOKEN }}
           server-type: ${{ inputs.server-type }}
           image: ubuntu-24.04
           name: flutter-engine-${{ github.run_id }}-${{ github.run_attempt }}
@@ -142,7 +142,7 @@ jobs:
         uses: ./.github/actions/hetzner-runner
         with:
           mode: delete
-          hcloud-token: ${{ secrets.HCLOUD_TOKEN }}
+          hcloud-token: ${{ secrets.FHS_HCLOUD_TOKEN }}
           name: flutter-engine-${{ github.run_id }}-${{ github.run_attempt }}
 
   sdk:
