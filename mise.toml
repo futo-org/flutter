@@ -42,24 +42,8 @@ run = [{ task = "engine:build host_debug" }]
 description = "Build the host engine in release mode"
 run = [{ task = "engine:build host_release" }]
 
-[tasks."release:version"]
-description = "Check a release version and print the Flutter version it is based on"
-hide = true
-usage = 'arg "<version>" help="Release version, the Flutter version followed by -futo.N, e.g. 3.50.0-futo.1"'
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-
-if [[ ! "$usage_version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-futo\.[0-9]+$ ]]; then
-  echo "Release version $usage_version must be the Flutter version followed by -futo.N, e.g. 3.50.0-futo.1" >&2
-  exit 1
-fi
-
-echo "${BASH_REMATCH[1]}"
-'''
-
 [tasks."release:engine"]
-description = "Build the release engine artifacts that a release puts in the Flutter SDK"
+description = "Build the release mode GTK and embedder engines published in releases"
 usage = 'arg "<arch>" help="x64 or arm64"'
 run = '''
 #!/usr/bin/env bash
@@ -81,44 +65,9 @@ third_party/ninja/ninja -C "engine/src/out/$target_dir" \
 
 archives="engine/src/out/$target_dir/zip_archives"
 mkdir -p engine/src/out/release_artifacts
-cp "$archives/linux-$usage_arch-release/linux-$usage_arch-flutter-gtk.zip" engine/src/out/release_artifacts/
-cp "$archives/linux-$usage_arch/linux-$usage_arch-embedder.zip" "engine/src/out/release_artifacts/linux-$usage_arch-release-embedder.zip"
+cp "$archives/linux-$usage_arch-release/linux-$usage_arch-flutter-gtk.zip" \
+  "engine/src/out/release_artifacts/flutter-linux-$usage_arch-release-gtk.zip"
+cp "$archives/linux-$usage_arch/linux-$usage_arch-embedder.zip" \
+  "engine/src/out/release_artifacts/flutter-linux-$usage_arch-release-embedder.zip"
 '''
 
-[tasks."release:sdk"]
-description = "Assemble the Flutter SDK for this machine's architecture with the engine artifacts from release:engine"
-usage = 'arg "<version>" help="Release version, e.g. 3.50.0-futo.1"'
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-
-flutter_version="$(mise run -q release:version "$usage_version")"
-
-case "$(uname -m)" in
-  x86_64) arch=x64 ;;
-  aarch64) arch=arm64 ;;
-  *) echo "Unsupported architecture $(uname -m)" >&2; exit 1 ;;
-esac
-
-release_dir="$PWD/engine/src/out/release_artifacts"
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
-sdk="$work/flutter"
-
-# The SDK is a git checkout like the official ones. The tool reads its version
-# from a stable tag on HEAD and its channel from the branch name, and only uses
-# the upstream engine.version for the artifacts it downloads if that file is
-# tracked by git.
-git init -q "$sdk"
-git -C "$sdk" fetch -q --depth 1 "file://$PWD" HEAD
-git -C "$sdk" checkout -q -b stable FETCH_HEAD
-git -C "$sdk" tag "$flutter_version"
-
-"$sdk/bin/flutter" --suppress-analytics precache --linux
-
-engine="$sdk/bin/cache/artifacts/engine/linux-$arch-release"
-unzip -oq "$release_dir/linux-$arch-flutter-gtk.zip" -d "$engine"
-unzip -oq "$release_dir/linux-$arch-release-embedder.zip" -d "$engine/embedder"
-
-XZ_OPT=-T0 tar -C "$work" -cJf "$release_dir/flutter-sdk-linux-$arch.tar.xz" flutter
-'''

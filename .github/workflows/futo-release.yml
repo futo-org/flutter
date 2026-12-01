@@ -1,8 +1,8 @@
 name: FUTO Release
 
-# Builds the Linux engine (GTK desktop and embedder) in release mode and
-# publishes Flutter SDKs for linux-x64 and linux-arm64 containing it on a GitHub
-# release, for use with mise.
+# Builds the Linux engine (GTK desktop and embedder) in release mode for x64 and
+# arm64 and publishes it on a GitHub release. It is used with the upstream
+# Flutter SDK of the version the release is based on.
 #
 # Required secrets: FHS_HCLOUD_TOKEN, FHS_CI_APP_PRIVATE_KEY. Required variable:
 # FHS_CI_APP_ID. The FHS CI app needs administration write access to this
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version, the Flutter version this is based on followed by -futo.N, e.g. 3.50.0-futo.1'
+        description: 'Release version, the Flutter version this is based on followed by -futo.N, e.g. 3.50.1-futo.1'
         required: true
         type: string
       server-type:
@@ -33,20 +33,15 @@ jobs:
     name: Check version
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Set up mise
-        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
-
       - name: Check version
         env:
           VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          mise run -q release:version "$VERSION"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-futo\.[0-9]+$ ]]; then
+            echo "::error::Release version $VERSION must be the Flutter version followed by -futo.N, e.g. 3.50.1-futo.1"
+            exit 1
+          fi
           if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "::error::Release $VERSION already exists"
             exit 1
@@ -145,69 +140,26 @@ jobs:
           hcloud-token: ${{ secrets.FHS_HCLOUD_TOKEN }}
           name: flutter-engine-${{ github.run_id }}-${{ github.run_attempt }}
 
-  sdk:
-    name: Assemble SDK (${{ matrix.arch }})
-    needs: engine
-    strategy:
-      matrix:
-        include:
-          # The SDK is assembled on its host architecture, as the Flutter tool
-          # downloads the Dart SDK and artifacts for the machine it runs on.
-          - arch: x64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Download engine artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: engine
-          path: engine/src/out/release_artifacts
-
-      - name: Set up mise
-        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
-
-      - name: Assemble SDK
-        env:
-          VERSION: ${{ inputs.version }}
-        run: mise run release:sdk "$VERSION"
-
-      - name: Upload SDK
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: sdk-${{ matrix.arch }}
-          path: engine/src/out/release_artifacts/flutter-sdk-linux-${{ matrix.arch }}.tar.xz
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-
   release:
     name: Publish release
-    needs: sdk
+    needs: engine
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - name: Download SDKs
+      - name: Download engine artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: sdk-*
-          path: sdk
-          merge-multiple: true
+          name: engine
+          path: engine
 
       - name: Create release
         env:
           VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$VERSION" sdk/*.tar.xz \
+          gh release create "$VERSION" engine/*.zip \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "$VERSION" \
-            --notes "Flutter SDK for Linux with the FUTO engine, built from $GITHUB_SHA."
+            --notes "Linux engine in release mode for Flutter ${VERSION%-futo.*}, built from $GITHUB_SHA."
