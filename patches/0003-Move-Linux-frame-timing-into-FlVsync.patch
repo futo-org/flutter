@@ -1,0 +1,1070 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dec05eba <dec05eba@protonmail.com>
+Date: Mon, 30 Nov 2026 22:30:21 +0100
+Subject: [PATCH] Move Linux frame timing into FlVsync
+
+FlVsync starts frames on a timer at the refresh rate of the monitor the
+window is on, in phase with the last reported vblank. FlX11Vsync is now a
+subclass of it, so its timer fallback stays in phase with the vblanks
+reported by X11 Present. Displays other than X11, such as Wayland, use the
+timer instead of the engine's fixed 60 Hz one.
+---
+ .../src/flutter/shell/platform/linux/BUILD.gn |   2 +
+ .../flutter/shell/platform/linux/fl_engine.cc |  27 ++-
+ .../flutter/shell/platform/linux/fl_vsync.cc  | 172 +++++++++++++++++
+ .../flutter/shell/platform/linux/fl_vsync.h   | 160 ++++++++++++++++
+ .../shell/platform/linux/fl_vsync_test.cc     | 120 ++++++++++++
+ .../shell/platform/linux/fl_x11_vsync.cc      | 176 +++++++-----------
+ .../shell/platform/linux/fl_x11_vsync.h       |  61 +-----
+ .../shell/platform/linux/fl_x11_vsync_test.cc |  24 +--
+ 8 files changed, 562 insertions(+), 180 deletions(-)
+ create mode 100644 engine/src/flutter/shell/platform/linux/fl_vsync.cc
+ create mode 100644 engine/src/flutter/shell/platform/linux/fl_vsync.h
+ create mode 100644 engine/src/flutter/shell/platform/linux/fl_vsync_test.cc
+
+diff --git a/engine/src/flutter/shell/platform/linux/BUILD.gn b/engine/src/flutter/shell/platform/linux/BUILD.gn
+index 76e39cd3480..5447f9a4660 100644
+--- a/engine/src/flutter/shell/platform/linux/BUILD.gn
++++ b/engine/src/flutter/shell/platform/linux/BUILD.gn
+@@ -186,6 +186,7 @@ source_set("flutter_linux_sources") {
+     "fl_view_renderer_opengl.cc",
+     "fl_view_renderer_software.cc",
+     "fl_view_renderer_subsurface.cc",
++    "fl_vsync.cc",
+     "fl_wayland_display.cc",
+     "fl_window_monitor.cc",
+     "fl_window_state_monitor.cc",
+@@ -294,6 +295,7 @@ executable("flutter_linux_unittests") {
+     "fl_view_renderer_software_test.cc",
+     "fl_view_renderer_subsurface_test.cc",
+     "fl_view_test.cc",
++    "fl_vsync_test.cc",
+     "fl_wayland_display_test.cc",
+     "fl_window_monitor_test.cc",
+     "fl_window_state_monitor_test.cc",
+diff --git a/engine/src/flutter/shell/platform/linux/fl_engine.cc b/engine/src/flutter/shell/platform/linux/fl_engine.cc
+index bdfa03eaccc..cd744a43093 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_engine.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_engine.cc
+@@ -48,7 +48,7 @@ struct _FlEngine {
+   // Watches for monitors changes to update engine.
+   FlDisplayMonitor* display_monitor;
+ 
+-  FlX11Vsync* vsync;
++  FlVsync* vsync;
+ 
+   // Type of rendering performed.
+   FlutterRendererType renderer_type;
+@@ -597,7 +597,7 @@ static void fl_engine_dispose(GObject* object) {
+ 
+   // The engine has to get back any pending vsync request before it shuts down.
+   if (self->vsync != nullptr) {
+-    fl_x11_vsync_stop(self->vsync);
++    fl_vsync_stop(self->vsync);
+   }
+ 
+   if (self->engine != nullptr) {
+@@ -767,7 +767,7 @@ FlDisplayMonitor* fl_engine_get_display_monitor(FlEngine* self) {
+   return self->display_monitor;
+ }
+ 
+-// Called by FlX11Vsync when a frame can start.
++// Called by FlVsync when a frame can start.
+ static void vsync_ready_cb(intptr_t baton,
+                            uint64_t frame_start_time_nanos,
+                            uint64_t frame_target_time_nanos,
+@@ -783,7 +783,17 @@ static void vsync_ready_cb(intptr_t baton,
+ // Called by the engine when it wants to start a frame.
+ static void fl_engine_vsync_cb(void* user_data, intptr_t baton) {
+   FlEngine* self = static_cast<FlEngine*>(user_data);
+-  fl_x11_vsync_wait(self->vsync, baton);
++  fl_vsync_wait(self->vsync, baton);
++}
++
++static FlVsync* create_vsync(FlEngine* self) {
++  FlX11Vsync* x11_vsync =
++      fl_x11_vsync_new(gdk_display_get_default(), vsync_ready_cb, self);
++  if (x11_vsync != nullptr) {
++    return FL_VSYNC(x11_vsync);
++  }
++
++  return fl_vsync_new(vsync_ready_cb, self);
+ }
+ 
+ gboolean fl_engine_start(FlEngine* self, GError** error) {
+@@ -910,11 +920,8 @@ gboolean fl_engine_start(FlEngine* self, GError** error) {
+   args.engine_id = reinterpret_cast<int64_t>(self);
+ 
+   g_clear_object(&self->vsync);
+-  self->vsync =
+-      fl_x11_vsync_new(gdk_display_get_default(), vsync_ready_cb, self);
+-  if (self->vsync != nullptr) {
+-    args.vsync_callback = fl_engine_vsync_cb;
+-  }
++  self->vsync = create_vsync(self);
++  args.vsync_callback = fl_engine_vsync_cb;
+ 
+   FlutterCompositor compositor = {};
+   compositor.struct_size = sizeof(FlutterCompositor);
+@@ -995,7 +1002,7 @@ void fl_engine_set_vsync_window(FlEngine* self, GdkWindow* window) {
+   g_return_if_fail(FL_IS_ENGINE(self));
+ 
+   if (self->vsync != nullptr) {
+-    fl_x11_vsync_set_window(self->vsync, window);
++    fl_vsync_set_window(self->vsync, window);
+   }
+ }
+ 
+diff --git a/engine/src/flutter/shell/platform/linux/fl_vsync.cc b/engine/src/flutter/shell/platform/linux/fl_vsync.cc
+new file mode 100644
+index 00000000000..61de0482dde
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/fl_vsync.cc
+@@ -0,0 +1,172 @@
++// Copyright 2013 The Flutter Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "flutter/shell/platform/linux/fl_vsync.h"
++
++static constexpr gint64 kNanosecondsPerSecond = 1000000000;
++static constexpr gint64 kDefaultFrameIntervalNanoseconds =
++    kNanosecondsPerSecond / 60;
++
++typedef struct {
++  FlVsyncCallback callback;
++  gpointer callback_data;
++
++  GMutex mutex;
++  gint64 vblank_time_ns;
++  gint64 frame_interval_ns;
++} FlVsyncPrivate;
++
++G_DEFINE_TYPE_WITH_PRIVATE(FlVsync, fl_vsync, G_TYPE_OBJECT)
++
++static gint64 get_time_ns() {
++  return g_get_monotonic_time() * 1000;
++}
++
++static void fl_vsync_real_set_window(FlVsync* self, GdkWindow* window) {
++  FlVsyncPrivate* priv =
++      static_cast<FlVsyncPrivate*>(fl_vsync_get_instance_private(self));
++
++  GdkMonitor* monitor =
++      gdk_display_get_monitor_at_window(gdk_window_get_display(window), window);
++  int refresh_rate_mhz =
++      monitor != nullptr ? gdk_monitor_get_refresh_rate(monitor) : 0;
++  if (refresh_rate_mhz <= 0) {
++    return;
++  }
++
++  g_mutex_lock(&priv->mutex);
++  priv->frame_interval_ns = kNanosecondsPerSecond * 1000 / refresh_rate_mhz;
++  g_mutex_unlock(&priv->mutex);
++}
++
++static void fl_vsync_real_wait(FlVsync* self, intptr_t baton) {
++  fl_vsync_complete_on_timer(self, baton);
++}
++
++static void fl_vsync_real_stop(FlVsync* self) {}
++
++static void fl_vsync_finalize(GObject* object) {
++  FlVsyncPrivate* priv = static_cast<FlVsyncPrivate*>(
++      fl_vsync_get_instance_private(FL_VSYNC(object)));
++
++  g_mutex_clear(&priv->mutex);
++
++  G_OBJECT_CLASS(fl_vsync_parent_class)->finalize(object);
++}
++
++static void fl_vsync_class_init(FlVsyncClass* klass) {
++  G_OBJECT_CLASS(klass)->finalize = fl_vsync_finalize;
++
++  klass->set_window = fl_vsync_real_set_window;
++  klass->wait = fl_vsync_real_wait;
++  klass->stop = fl_vsync_real_stop;
++}
++
++static void fl_vsync_init(FlVsync* self) {
++  FlVsyncPrivate* priv =
++      static_cast<FlVsyncPrivate*>(fl_vsync_get_instance_private(self));
++
++  g_mutex_init(&priv->mutex);
++  priv->vblank_time_ns = get_time_ns();
++  priv->frame_interval_ns = kDefaultFrameIntervalNanoseconds;
++}
++
++FlVsync* fl_vsync_new(FlVsyncCallback callback, gpointer user_data) {
++  FlVsync* self = FL_VSYNC(g_object_new(fl_vsync_get_type(), nullptr));
++  fl_vsync_set_callback(self, callback, user_data);
++  return self;
++}
++
++void fl_vsync_set_callback(FlVsync* self,
++                           FlVsyncCallback callback,
++                           gpointer user_data) {
++  g_return_if_fail(FL_IS_VSYNC(self));
++  FlVsyncPrivate* priv =
++      static_cast<FlVsyncPrivate*>(fl_vsync_get_instance_private(self));
++
++  priv->callback = callback;
++  priv->callback_data = user_data;
++}
++
++void fl_vsync_set_window(FlVsync* self, GdkWindow* window) {
++  g_return_if_fail(FL_IS_VSYNC(self));
++  g_return_if_fail(GDK_IS_WINDOW(window));
++
++  if (gdk_window_get_window_type(window) == GDK_WINDOW_OFFSCREEN) {
++    return;
++  }
++
++  FL_VSYNC_GET_CLASS(self)->set_window(self, window);
++}
++
++void fl_vsync_wait(FlVsync* self, intptr_t baton) {
++  g_return_if_fail(FL_IS_VSYNC(self));
++  g_return_if_fail(baton != 0);
++
++  FL_VSYNC_GET_CLASS(self)->wait(self, baton);
++}
++
++void fl_vsync_stop(FlVsync* self) {
++  g_return_if_fail(FL_IS_VSYNC(self));
++
++  FL_VSYNC_GET_CLASS(self)->stop(self);
++}
++
++void fl_vsync_notify_vblank(FlVsync* self,
++                            gint64 time_ns,
++                            gint64 frame_interval_ns) {
++  g_return_if_fail(FL_IS_VSYNC(self));
++  FlVsyncPrivate* priv =
++      static_cast<FlVsyncPrivate*>(fl_vsync_get_instance_private(self));
++
++  g_mutex_lock(&priv->mutex);
++  priv->vblank_time_ns = time_ns;
++  if (frame_interval_ns > 0) {
++    priv->frame_interval_ns = frame_interval_ns;
++  }
++  g_mutex_unlock(&priv->mutex);
++}
++
++gint64 fl_vsync_get_frame_interval(FlVsync* self) {
++  g_return_val_if_fail(FL_IS_VSYNC(self), kDefaultFrameIntervalNanoseconds);
++  FlVsyncPrivate* priv =
++      static_cast<FlVsyncPrivate*>(fl_vsync_get_instance_private(self));
++
++  g_mutex_lock(&priv->mutex);
++  gint64 frame_interval_ns = priv->frame_interval_ns;
++  g_mutex_unlock(&priv->mutex);
++
++  return frame_interval_ns;
++}
++
++void fl_vsync_complete(FlVsync* self,
++                       intptr_t baton,
++                       gint64 frame_start_time_ns) {
++  g_return_if_fail(FL_IS_VSYNC(self));
++  FlVsyncPrivate* priv =
++      static_cast<FlVsyncPrivate*>(fl_vsync_get_instance_private(self));
++
++  gint64 frame_interval_ns = fl_vsync_get_frame_interval(self);
++  priv->callback(baton, frame_start_time_ns,
++                 frame_start_time_ns + frame_interval_ns, priv->callback_data);
++}
++
++void fl_vsync_complete_on_timer(FlVsync* self, intptr_t baton) {
++  g_return_if_fail(FL_IS_VSYNC(self));
++  FlVsyncPrivate* priv =
++      static_cast<FlVsyncPrivate*>(fl_vsync_get_instance_private(self));
++
++  g_mutex_lock(&priv->mutex);
++  gint64 vblank_time_ns = priv->vblank_time_ns;
++  gint64 frame_interval_ns = priv->frame_interval_ns;
++  g_mutex_unlock(&priv->mutex);
++
++  gint64 elapsed_ns = get_time_ns() - vblank_time_ns;
++  gint64 frames = elapsed_ns / frame_interval_ns;
++  if (frames * frame_interval_ns > elapsed_ns) {
++    frames--;
++  }
++  gint64 start = vblank_time_ns + (frames + 1) * frame_interval_ns;
++  priv->callback(baton, start, start + frame_interval_ns, priv->callback_data);
++}
+diff --git a/engine/src/flutter/shell/platform/linux/fl_vsync.h b/engine/src/flutter/shell/platform/linux/fl_vsync.h
+new file mode 100644
+index 00000000000..b06bbc31c31
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/fl_vsync.h
+@@ -0,0 +1,160 @@
++// Copyright 2013 The Flutter Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef FLUTTER_SHELL_PLATFORM_LINUX_FL_VSYNC_H_
++#define FLUTTER_SHELL_PLATFORM_LINUX_FL_VSYNC_H_
++
++#include <gtk/gtk.h>
++
++G_BEGIN_DECLS
++
++G_DECLARE_DERIVABLE_TYPE(FlVsync, fl_vsync, FL, VSYNC, GObject)
++
++/**
++ * FlVsyncCallback:
++ * @baton: the baton passed to fl_vsync_wait().
++ * @frame_start_time_nanos: when the frame starts, on the monotonic clock.
++ * @frame_target_time_nanos: when the next frame is expected to start.
++ * @user_data: user data passed with the callback.
++ *
++ * Called when a frame can start. May be called from any thread.
++ */
++typedef void (*FlVsyncCallback)(intptr_t baton,
++                                uint64_t frame_start_time_nanos,
++                                uint64_t frame_target_time_nanos,
++                                gpointer user_data);
++
++/**
++ * FlVsync:
++ *
++ * #FlVsync times frames to the refresh of the monitor a window is on.
++ *
++ * Frames are started on a timer at the refresh rate of the monitor, in phase
++ * with the vblanks reported with fl_vsync_notify_vblank(). Subclasses can
++ * start frames on vblanks reported by the display server instead.
++ */
++
++struct _FlVsyncClass {
++  GObjectClass parent_class;
++
++  /**
++   * Virtual method called by fl_vsync_set_window(). Subclasses must chain up.
++   */
++  void (*set_window)(FlVsync* vsync, GdkWindow* window);
++
++  /**
++   * Virtual method called by fl_vsync_wait(). The default implementation
++   * completes the request with fl_vsync_complete_on_timer().
++   */
++  void (*wait)(FlVsync* vsync, intptr_t baton);
++
++  /**
++   * Virtual method called by fl_vsync_stop(). Subclasses must complete any
++   * pending request.
++   */
++  void (*stop)(FlVsync* vsync);
++};
++
++/**
++ * fl_vsync_new:
++ * @callback: function to call when a frame can start.
++ * @user_data: user data to pass to @callback.
++ *
++ * Creates an object to time frames on a timer.
++ *
++ * Returns: a new #FlVsync.
++ */
++FlVsync* fl_vsync_new(FlVsyncCallback callback, gpointer user_data);
++
++/**
++ * fl_vsync_set_callback:
++ * @vsync: an #FlVsync.
++ * @callback: function to call when a frame can start.
++ * @user_data: user data to pass to @callback.
++ *
++ * Sets the function to call when a frame can start. Called by subclass
++ * constructors, before any requests are made.
++ */
++void fl_vsync_set_callback(FlVsync* vsync,
++                           FlVsyncCallback callback,
++                           gpointer user_data);
++
++/**
++ * fl_vsync_set_window:
++ * @vsync: an #FlVsync.
++ * @window: the toplevel window the frames are shown in.
++ *
++ * Sets the window to time frames to. Call again when the window moves, so the
++ * refresh rate of the monitor it is on is used. Must be called on the GTK
++ * thread.
++ */
++void fl_vsync_set_window(FlVsync* vsync, GdkWindow* window);
++
++/**
++ * fl_vsync_wait:
++ * @vsync: an #FlVsync.
++ * @baton: a value to pass to the callback, which must not be zero.
++ *
++ * Requests the callback to be called when the next frame can start. Only one
++ * request may be pending at a time. May be called from any thread.
++ */
++void fl_vsync_wait(FlVsync* vsync, intptr_t baton);
++
++/**
++ * fl_vsync_stop:
++ * @vsync: an #FlVsync.
++ *
++ * Completes the pending request. Requests made after this are completed
++ * straight away. Must be called on the GTK thread.
++ */
++void fl_vsync_stop(FlVsync* vsync);
++
++/**
++ * fl_vsync_notify_vblank:
++ * @vsync: an #FlVsync.
++ * @time_ns: when a vblank occurred, on the monotonic clock.
++ * @frame_interval_ns: the time between vblanks, or zero if not known.
++ *
++ * Aligns the timer to a vblank of the monitor the frames are shown on. May be
++ * called from any thread.
++ */
++void fl_vsync_notify_vblank(FlVsync* vsync,
++                            gint64 time_ns,
++                            gint64 frame_interval_ns);
++
++/**
++ * fl_vsync_get_frame_interval:
++ * @vsync: an #FlVsync.
++ *
++ * Gets the time between frames. May be called from any thread.
++ *
++ * Returns: the time between frames in nanoseconds.
++ */
++gint64 fl_vsync_get_frame_interval(FlVsync* vsync);
++
++/**
++ * fl_vsync_complete:
++ * @vsync: an #FlVsync.
++ * @baton: the baton of the request.
++ * @frame_start_time_ns: when the frame starts, on the monotonic clock.
++ *
++ * Completes a request. Called by subclasses. May be called from any thread.
++ */
++void fl_vsync_complete(FlVsync* vsync,
++                       intptr_t baton,
++                       gint64 frame_start_time_ns);
++
++/**
++ * fl_vsync_complete_on_timer:
++ * @vsync: an #FlVsync.
++ * @baton: the baton of the request.
++ *
++ * Completes a request with the frame starting on the first vblank of the timer
++ * after now. Called by subclasses. May be called from any thread.
++ */
++void fl_vsync_complete_on_timer(FlVsync* vsync, intptr_t baton);
++
++G_END_DECLS
++
++#endif  // FLUTTER_SHELL_PLATFORM_LINUX_FL_VSYNC_H_
+diff --git a/engine/src/flutter/shell/platform/linux/fl_vsync_test.cc b/engine/src/flutter/shell/platform/linux/fl_vsync_test.cc
+new file mode 100644
+index 00000000000..b8ed8ed04a9
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/fl_vsync_test.cc
+@@ -0,0 +1,120 @@
++// Copyright 2013 The Flutter Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "flutter/shell/platform/linux/fl_vsync.h"
++
++#include "gtest/gtest.h"
++
++static constexpr gint64 kFrameIntervalNanoseconds = 10000000;
++static constexpr gint64 kHourNanoseconds = G_GINT64_CONSTANT(3600000000000);
++
++typedef struct {
++  int count;
++  intptr_t baton;
++  gint64 start;
++  gint64 target;
++} Completed;
++
++static void vsync_cb(intptr_t baton,
++                     uint64_t frame_start_time_nanos,
++                     uint64_t frame_target_time_nanos,
++                     gpointer user_data) {
++  Completed* completed = static_cast<Completed*>(user_data);
++  completed->count++;
++  completed->baton = baton;
++  completed->start = frame_start_time_nanos;
++  completed->target = frame_target_time_nanos;
++}
++
++static gint64 get_time_ns() {
++  return g_get_monotonic_time() * 1000;
++}
++
++TEST(FlVsyncTest, Wait) {
++  Completed completed = {};
++  g_autoptr(FlVsync) vsync = fl_vsync_new(vsync_cb, &completed);
++  gint64 frame_interval_ns = fl_vsync_get_frame_interval(vsync);
++
++  gint64 before = get_time_ns();
++  fl_vsync_wait(vsync, 1);
++  gint64 after = get_time_ns();
++
++  EXPECT_EQ(completed.count, 1);
++  EXPECT_EQ(completed.baton, 1);
++  EXPECT_GT(completed.start, before);
++  EXPECT_LE(completed.start, after + frame_interval_ns);
++  EXPECT_EQ(completed.target, completed.start + frame_interval_ns);
++}
++
++TEST(FlVsyncTest, AlignedToVblank) {
++  Completed completed = {};
++  g_autoptr(FlVsync) vsync = fl_vsync_new(vsync_cb, &completed);
++
++  gint64 vblank = get_time_ns() - 3 * kFrameIntervalNanoseconds - 1234;
++  fl_vsync_notify_vblank(vsync, vblank, kFrameIntervalNanoseconds);
++
++  gint64 before = get_time_ns();
++  fl_vsync_wait(vsync, 1);
++  gint64 after = get_time_ns();
++
++  EXPECT_EQ(completed.count, 1);
++  EXPECT_EQ((completed.start - vblank) % kFrameIntervalNanoseconds, 0);
++  EXPECT_GT(completed.start, before);
++  EXPECT_LE(completed.start, after + kFrameIntervalNanoseconds);
++  EXPECT_EQ(completed.target, completed.start + kFrameIntervalNanoseconds);
++}
++
++// A vblank time later than now, e.g. a prediction, still gives the next vblank
++// after now.
++TEST(FlVsyncTest, AlignedToFutureVblank) {
++  Completed completed = {};
++  g_autoptr(FlVsync) vsync = fl_vsync_new(vsync_cb, &completed);
++
++  gint64 vblank = get_time_ns() + 5 * kFrameIntervalNanoseconds / 2;
++  fl_vsync_notify_vblank(vsync, vblank, kFrameIntervalNanoseconds);
++
++  gint64 before = get_time_ns();
++  fl_vsync_wait(vsync, 1);
++  gint64 after = get_time_ns();
++
++  EXPECT_EQ((vblank - completed.start) % kFrameIntervalNanoseconds, 0);
++  EXPECT_GT(completed.start, before);
++  EXPECT_LE(completed.start, after + kFrameIntervalNanoseconds);
++}
++
++TEST(FlVsyncTest, VblankWithUnknownFrameInterval) {
++  Completed completed = {};
++  g_autoptr(FlVsync) vsync = fl_vsync_new(vsync_cb, &completed);
++
++  gint64 vblank = get_time_ns();
++  fl_vsync_notify_vblank(vsync, vblank, kFrameIntervalNanoseconds);
++  fl_vsync_notify_vblank(vsync, vblank + 1234, 0);
++  EXPECT_EQ(fl_vsync_get_frame_interval(vsync), kFrameIntervalNanoseconds);
++
++  fl_vsync_wait(vsync, 1);
++  EXPECT_EQ((completed.start - vblank - 1234) % kFrameIntervalNanoseconds, 0);
++}
++
++// The engine waits for the next frame once the previous one has started, which
++// can be on the same microsecond as the vblank it started on.
++TEST(FlVsyncTest, WaitOnVblank) {
++  Completed completed = {};
++  g_autoptr(FlVsync) vsync = fl_vsync_new(vsync_cb, &completed);
++
++  gint64 vblank = get_time_ns();
++  fl_vsync_notify_vblank(vsync, vblank, kHourNanoseconds);
++  fl_vsync_wait(vsync, 1);
++
++  EXPECT_EQ(completed.start, vblank + kHourNanoseconds);
++}
++
++TEST(FlVsyncTest, WaitAfterStop) {
++  Completed completed = {};
++  g_autoptr(FlVsync) vsync = fl_vsync_new(vsync_cb, &completed);
++
++  fl_vsync_stop(vsync);
++  fl_vsync_wait(vsync, 1);
++
++  EXPECT_EQ(completed.count, 1);
++}
+diff --git a/engine/src/flutter/shell/platform/linux/fl_x11_vsync.cc b/engine/src/flutter/shell/platform/linux/fl_x11_vsync.cc
+index 0ae4ce3bf4d..3d47d00a011 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_x11_vsync.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_x11_vsync.cc
+@@ -13,10 +13,6 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
+-static constexpr gint64 kNanosecondsPerSecond = 1000000000;
+-static constexpr gint64 kDefaultFrameIntervalNanoseconds =
+-    kNanosecondsPerSecond / 60;
+-
+ // How long to wait for a vblank, in frame intervals, before starting a frame
+ // anyway.
+ static constexpr gint64 kVblankTimeoutFrames = 2;
+@@ -36,7 +32,6 @@ typedef struct {
+ 
+   uint64_t last_ust;
+   uint64_t last_msc;
+-  gint64 frame_interval_ns;
+ } PresentConnection;
+ 
+ typedef struct {
+@@ -46,19 +41,11 @@ typedef struct {
+   gint64 baton_time_ns;
+ 
+   xcb_window_t window;
+-  gint64 frame_interval_ns;
+   gboolean use_present;
+ } SharedState;
+ 
+ struct _FlX11Vsync {
+-  GObject parent_instance;
+-
+-  GdkDisplay* display;
+-
+-  FlX11VsyncCallback callback;
+-  gpointer callback_data;
+-
+-  gint64 phase_ns;
++  FlVsync parent_instance;
+ 
+   SharedState shared;
+ 
+@@ -67,7 +54,7 @@ struct _FlX11Vsync {
+   int wake_fd;
+ };
+ 
+-G_DEFINE_TYPE(FlX11Vsync, fl_x11_vsync, G_TYPE_OBJECT)
++G_DEFINE_TYPE(FlX11Vsync, fl_x11_vsync, fl_vsync_get_type())
+ 
+ static gint64 get_time_ns() {
+   return g_get_monotonic_time() * 1000;
+@@ -79,24 +66,18 @@ static intptr_t take_baton(SharedState* shared) {
+   return baton;
+ }
+ 
+-static void complete_on_timer(FlX11Vsync* self,
+-                              intptr_t baton,
+-                              gint64 frame_interval_ns) {
+-  gint64 elapsed = get_time_ns() - self->phase_ns;
+-  gint64 frames = (elapsed + frame_interval_ns - 1) / frame_interval_ns;
+-  gint64 start = self->phase_ns + frames * frame_interval_ns;
+-  self->callback(baton, start, start + frame_interval_ns, self->callback_data);
++static gint64 get_vblank_timeout_ns(FlX11Vsync* self) {
++  return kVblankTimeoutFrames * fl_vsync_get_frame_interval(FL_VSYNC(self));
+ }
+ 
+ static void fall_back_to_timer(FlX11Vsync* self) {
+   g_mutex_lock(&self->shared.mutex);
+   self->shared.use_present = FALSE;
+   intptr_t baton = take_baton(&self->shared);
+-  gint64 frame_interval_ns = self->shared.frame_interval_ns;
+   g_mutex_unlock(&self->shared.mutex);
+ 
+   if (baton != 0) {
+-    complete_on_timer(self, baton, frame_interval_ns);
++    fl_vsync_complete_on_timer(FL_VSYNC(self), baton);
+   }
+ }
+ 
+@@ -122,7 +103,6 @@ static void select_window(PresentConnection* present, xcb_window_t window) {
+   present->window = window;
+   present->serial = 0;
+   present->last_msc = 0;
+-  present->frame_interval_ns = 0;
+ }
+ 
+ // Requests an event on the next vblank of the monitor the window is on.
+@@ -156,24 +136,23 @@ static void handle_complete_notify(FlX11Vsync* self,
+     return;
+   }
+ 
++  gint64 frame_interval_ns = 0;
+   if (present->last_msc != 0 && event->msc > present->last_msc) {
+-    present->frame_interval_ns = (event->ust - present->last_ust) * 1000 /
+-                                 (event->msc - present->last_msc);
++    frame_interval_ns = (event->ust - present->last_ust) * 1000 /
++                        (event->msc - present->last_msc);
+   }
+   present->last_ust = event->ust;
+   present->last_msc = event->msc;
+ 
++  gint64 time_ns = event->ust * 1000;
++  fl_vsync_notify_vblank(FL_VSYNC(self), time_ns, frame_interval_ns);
++
+   g_mutex_lock(&self->shared.mutex);
+   intptr_t baton = take_baton(&self->shared);
+-  gint64 frame_interval_ns = present->frame_interval_ns != 0
+-                                 ? present->frame_interval_ns
+-                                 : self->shared.frame_interval_ns;
+   g_mutex_unlock(&self->shared.mutex);
+ 
+   if (baton != 0) {
+-    gint64 start = event->ust * 1000;
+-    self->callback(baton, start, start + frame_interval_ns,
+-                   self->callback_data);
++    fl_vsync_complete(FL_VSYNC(self), baton, time_ns);
+   }
+ }
+ 
+@@ -220,12 +199,12 @@ static void process_events(FlX11Vsync* self) {
+ }
+ 
+ static void check_timeout(FlX11Vsync* self) {
++  gint64 timeout_ns = get_vblank_timeout_ns(self);
++
+   g_mutex_lock(&self->shared.mutex);
+-  gint64 frame_interval_ns = self->shared.frame_interval_ns;
+   intptr_t baton = 0;
+   if (self->shared.baton != 0 &&
+-      get_time_ns() >= self->shared.baton_time_ns +
+-                           kVblankTimeoutFrames * frame_interval_ns) {
++      get_time_ns() >= self->shared.baton_time_ns + timeout_ns) {
+     baton = take_baton(&self->shared);
+   }
+   g_mutex_unlock(&self->shared.mutex);
+@@ -236,7 +215,7 @@ static void check_timeout(FlX11Vsync* self) {
+ 
+   // A vblank reported for the request later is stale.
+   self->present.serial = 0;
+-  complete_on_timer(self, baton, frame_interval_ns);
++  fl_vsync_complete_on_timer(FL_VSYNC(self), baton);
+ }
+ 
+ static gpointer present_thread_cb(gpointer user_data) {
+@@ -248,13 +227,14 @@ static gpointer present_thread_cb(gpointer user_data) {
+       {.fd = self->wake_fd, .events = POLLIN}};
+ 
+   while (TRUE) {
++    gint64 timeout_ns = get_vblank_timeout_ns(self);
++
+     g_mutex_lock(&self->shared.mutex);
+     gboolean use_present = self->shared.use_present;
+     xcb_window_t window =
+         self->shared.window != XCB_NONE ? self->shared.window : present->root;
+     gboolean waiting = self->shared.baton != 0;
+-    gint64 deadline_ns = self->shared.baton_time_ns +
+-                         kVblankTimeoutFrames * self->shared.frame_interval_ns;
++    gint64 deadline_ns = self->shared.baton_time_ns + timeout_ns;
+     g_mutex_unlock(&self->shared.mutex);
+ 
+     if (!use_present) {
+@@ -349,16 +329,59 @@ static gboolean start_present(FlX11Vsync* self, const gchar* display_name) {
+   return TRUE;
+ }
+ 
++static void fl_x11_vsync_set_window(FlVsync* vsync, GdkWindow* window) {
++  FlX11Vsync* self = FL_X11_VSYNC(vsync);
++
++  FL_VSYNC_CLASS(fl_x11_vsync_parent_class)->set_window(vsync, window);
++
++  g_mutex_lock(&self->shared.mutex);
++  self->shared.window = gdk_x11_window_get_xid(window);
++  g_mutex_unlock(&self->shared.mutex);
++
++  wake(self);
++}
++
++static void fl_x11_vsync_wait(FlVsync* vsync, intptr_t baton) {
++  FlX11Vsync* self = FL_X11_VSYNC(vsync);
++
++  g_mutex_lock(&self->shared.mutex);
++  if (!self->shared.use_present) {
++    g_mutex_unlock(&self->shared.mutex);
++    fl_vsync_complete_on_timer(vsync, baton);
++    return;
++  }
++  self->shared.baton = baton;
++  self->shared.baton_time_ns = get_time_ns();
++  g_mutex_unlock(&self->shared.mutex);
++
++  wake(self);
++}
++
++static void fl_x11_vsync_stop(FlVsync* vsync) {
++  FlX11Vsync* self = FL_X11_VSYNC(vsync);
++
++  g_mutex_lock(&self->shared.mutex);
++  self->shared.use_present = FALSE;
++  g_mutex_unlock(&self->shared.mutex);
++
++  if (self->thread != nullptr) {
++    wake(self);
++    g_thread_join(self->thread);
++    self->thread = nullptr;
++  }
++
++  fall_back_to_timer(self);
++}
++
+ static void fl_x11_vsync_dispose(GObject* object) {
+   FlX11Vsync* self = FL_X11_VSYNC(object);
+ 
+-  fl_x11_vsync_stop(self);
++  fl_x11_vsync_stop(FL_VSYNC(self));
+   if (self->wake_fd >= 0) {
+     close(self->wake_fd);
+     self->wake_fd = -1;
+   }
+   g_clear_pointer(&self->present.connection, xcb_disconnect);
+-  g_clear_object(&self->display);
+ 
+   G_OBJECT_CLASS(fl_x11_vsync_parent_class)->dispose(object);
+ }
+@@ -375,16 +398,20 @@ static void fl_x11_vsync_class_init(FlX11VsyncClass* klass) {
+   GObjectClass* object_class = G_OBJECT_CLASS(klass);
+   object_class->dispose = fl_x11_vsync_dispose;
+   object_class->finalize = fl_x11_vsync_finalize;
++
++  FlVsyncClass* vsync_class = FL_VSYNC_CLASS(klass);
++  vsync_class->set_window = fl_x11_vsync_set_window;
++  vsync_class->wait = fl_x11_vsync_wait;
++  vsync_class->stop = fl_x11_vsync_stop;
+ }
+ 
+ static void fl_x11_vsync_init(FlX11Vsync* self) {
+   g_mutex_init(&self->shared.mutex);
+-  self->shared.frame_interval_ns = kDefaultFrameIntervalNanoseconds;
+   self->wake_fd = -1;
+ }
+ 
+ FlX11Vsync* fl_x11_vsync_new(GdkDisplay* display,
+-                             FlX11VsyncCallback callback,
++                             FlVsyncCallback callback,
+                              gpointer user_data) {
+   if (display == nullptr || !GDK_IS_X11_DISPLAY(display)) {
+     return nullptr;
+@@ -392,68 +419,7 @@ FlX11Vsync* fl_x11_vsync_new(GdkDisplay* display,
+ 
+   FlX11Vsync* self =
+       FL_X11_VSYNC(g_object_new(fl_x11_vsync_get_type(), nullptr));
+-  self->display = GDK_DISPLAY(g_object_ref(display));
+-  self->callback = callback;
+-  self->callback_data = user_data;
+-  self->phase_ns = get_time_ns();
++  fl_vsync_set_callback(FL_VSYNC(self), callback, user_data);
+   self->shared.use_present = start_present(self, gdk_display_get_name(display));
+   return self;
+ }
+-
+-void fl_x11_vsync_set_window(FlX11Vsync* self, GdkWindow* window) {
+-  g_return_if_fail(FL_IS_X11_VSYNC(self));
+-  g_return_if_fail(GDK_IS_WINDOW(window));
+-
+-  if (gdk_window_get_window_type(window) == GDK_WINDOW_OFFSCREEN) {
+-    return;
+-  }
+-
+-  GdkMonitor* monitor =
+-      gdk_display_get_monitor_at_window(self->display, window);
+-  int refresh_rate_mhz =
+-      monitor != nullptr ? gdk_monitor_get_refresh_rate(monitor) : 0;
+-
+-  g_mutex_lock(&self->shared.mutex);
+-  self->shared.window = gdk_x11_window_get_xid(window);
+-  if (refresh_rate_mhz > 0) {
+-    self->shared.frame_interval_ns =
+-        kNanosecondsPerSecond * 1000 / refresh_rate_mhz;
+-  }
+-  g_mutex_unlock(&self->shared.mutex);
+-
+-  wake(self);
+-}
+-
+-void fl_x11_vsync_wait(FlX11Vsync* self, intptr_t baton) {
+-  g_return_if_fail(FL_IS_X11_VSYNC(self));
+-  g_return_if_fail(baton != 0);
+-
+-  g_mutex_lock(&self->shared.mutex);
+-  if (!self->shared.use_present) {
+-    gint64 frame_interval_ns = self->shared.frame_interval_ns;
+-    g_mutex_unlock(&self->shared.mutex);
+-    complete_on_timer(self, baton, frame_interval_ns);
+-    return;
+-  }
+-  self->shared.baton = baton;
+-  self->shared.baton_time_ns = get_time_ns();
+-  g_mutex_unlock(&self->shared.mutex);
+-
+-  wake(self);
+-}
+-
+-void fl_x11_vsync_stop(FlX11Vsync* self) {
+-  g_return_if_fail(FL_IS_X11_VSYNC(self));
+-
+-  g_mutex_lock(&self->shared.mutex);
+-  self->shared.use_present = FALSE;
+-  g_mutex_unlock(&self->shared.mutex);
+-
+-  if (self->thread != nullptr) {
+-    wake(self);
+-    g_thread_join(self->thread);
+-    self->thread = nullptr;
+-  }
+-
+-  fall_back_to_timer(self);
+-}
+diff --git a/engine/src/flutter/shell/platform/linux/fl_x11_vsync.h b/engine/src/flutter/shell/platform/linux/fl_x11_vsync.h
+index 0df9a7b10f4..54e5e14f48b 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_x11_vsync.h
++++ b/engine/src/flutter/shell/platform/linux/fl_x11_vsync.h
+@@ -5,35 +5,20 @@
+ #ifndef FLUTTER_SHELL_PLATFORM_LINUX_FL_X11_VSYNC_H_
+ #define FLUTTER_SHELL_PLATFORM_LINUX_FL_X11_VSYNC_H_
+ 
+-#include <gtk/gtk.h>
++#include "flutter/shell/platform/linux/fl_vsync.h"
+ 
+ G_BEGIN_DECLS
+ 
+-G_DECLARE_FINAL_TYPE(FlX11Vsync, fl_x11_vsync, FL, X11_VSYNC, GObject)
+-
+-/**
+- * FlX11VsyncCallback:
+- * @baton: the baton passed to fl_x11_vsync_wait().
+- * @frame_start_time_nanos: when the frame starts, on the monotonic clock.
+- * @frame_target_time_nanos: when the next frame is expected to start.
+- * @user_data: user data passed to fl_x11_vsync_new().
+- *
+- * Called when a frame can start. May be called from any thread.
+- */
+-typedef void (*FlX11VsyncCallback)(intptr_t baton,
+-                                   uint64_t frame_start_time_nanos,
+-                                   uint64_t frame_target_time_nanos,
+-                                   gpointer user_data);
++G_DECLARE_FINAL_TYPE(FlX11Vsync, fl_x11_vsync, FL, X11_VSYNC, FlVsync)
+ 
+ /**
+  * FlX11Vsync:
+  *
+- * #FlX11Vsync times frames to the refresh of the monitor a window is on.
+- *
+- * Frames are started on the vblanks reported by the X11 Present extension. The
+- * NVIDIA proprietary driver doesn't report them reliably, so there frames are
+- * instead started at the refresh rate of the monitor. Frames also fall back to
+- * this when vblanks are not reported, e.g. while the window is not mapped.
++ * #FlX11Vsync is an #FlVsync that starts frames on the vblanks reported by the
++ * X11 Present extension. The NVIDIA proprietary driver doesn't report them
++ * reliably, so there frames are started on the timer instead. Frames also fall
++ * back to the timer when vblanks are not reported, e.g. while the window is not
++ * mapped.
+  */
+ 
+ /**
+@@ -49,39 +34,9 @@ typedef void (*FlX11VsyncCallback)(intptr_t baton,
+  * @display is not an X11 display.
+  */
+ FlX11Vsync* fl_x11_vsync_new(GdkDisplay* display,
+-                             FlX11VsyncCallback callback,
++                             FlVsyncCallback callback,
+                              gpointer user_data);
+ 
+-/**
+- * fl_x11_vsync_set_window:
+- * @vsync: an #FlX11Vsync.
+- * @window: the toplevel window the frames are shown in.
+- *
+- * Sets the window to time frames to. Call again when the window moves, so the
+- * refresh rate of the monitor it is on is used. Must be called on the GTK
+- * thread. Frames are timed to the screen until this is called.
+- */
+-void fl_x11_vsync_set_window(FlX11Vsync* vsync, GdkWindow* window);
+-
+-/**
+- * fl_x11_vsync_wait:
+- * @vsync: an #FlX11Vsync.
+- * @baton: a value to pass to the callback, which must not be zero.
+- *
+- * Requests the callback to be called when the next frame can start. Only one
+- * request may be pending at a time. May be called from any thread.
+- */
+-void fl_x11_vsync_wait(FlX11Vsync* vsync, intptr_t baton);
+-
+-/**
+- * fl_x11_vsync_stop:
+- * @vsync: an #FlX11Vsync.
+- *
+- * Stops waiting for vblanks and completes the pending request. Requests made
+- * after this are completed straight away. Must be called on the GTK thread.
+- */
+-void fl_x11_vsync_stop(FlX11Vsync* vsync);
+-
+ G_END_DECLS
+ 
+ #endif  // FLUTTER_SHELL_PLATFORM_LINUX_FL_X11_VSYNC_H_
+diff --git a/engine/src/flutter/shell/platform/linux/fl_x11_vsync_test.cc b/engine/src/flutter/shell/platform/linux/fl_x11_vsync_test.cc
+index 2f059e613e8..b3ac10c1b80 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_x11_vsync_test.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_x11_vsync_test.cc
+@@ -88,7 +88,7 @@ TEST_F(FlX11VsyncTest, Wait) {
+   ASSERT_NE(vsync, nullptr);
+ 
+   uint64_t now = g_get_monotonic_time() * 1000;
+-  fl_x11_vsync_wait(vsync, 1);
++  fl_vsync_wait(FL_VSYNC(vsync), 1);
+   ASSERT_TRUE(WaitForCompleted(1));
+ 
+   EXPECT_EQ(last_baton, 1);
+@@ -101,11 +101,11 @@ TEST_F(FlX11VsyncTest, FramesAdvance) {
+   g_autoptr(FlX11Vsync) vsync = CreateVsync();
+   ASSERT_NE(vsync, nullptr);
+ 
+-  fl_x11_vsync_wait(vsync, 1);
++  fl_vsync_wait(FL_VSYNC(vsync), 1);
+   ASSERT_TRUE(WaitForCompleted(1));
+   uint64_t first_start = last_start;
+ 
+-  fl_x11_vsync_wait(vsync, 2);
++  fl_vsync_wait(FL_VSYNC(vsync), 2);
+   ASSERT_TRUE(WaitForCompleted(2));
+   EXPECT_EQ(last_baton, 2);
+   EXPECT_GT(last_start, first_start);
+@@ -118,8 +118,8 @@ TEST_F(FlX11VsyncTest, WaitForUnmappedWindow) {
+   ASSERT_NE(vsync, nullptr);
+   GdkWindow* window = create_window();
+ 
+-  fl_x11_vsync_set_window(vsync, window);
+-  fl_x11_vsync_wait(vsync, 1);
++  fl_vsync_set_window(FL_VSYNC(vsync), window);
++  fl_vsync_wait(FL_VSYNC(vsync), 1);
+   EXPECT_TRUE(WaitForCompleted(1));
+ 
+   gdk_window_destroy(window);
+@@ -131,13 +131,13 @@ TEST_F(FlX11VsyncTest, WaitForDestroyedWindow) {
+   ASSERT_NE(vsync, nullptr);
+   GdkWindow* window = create_window();
+ 
+-  fl_x11_vsync_set_window(vsync, window);
++  fl_vsync_set_window(FL_VSYNC(vsync), window);
+   gdk_window_destroy(window);
+   gdk_display_sync(get_display());
+ 
+-  fl_x11_vsync_wait(vsync, 1);
++  fl_vsync_wait(FL_VSYNC(vsync), 1);
+   ASSERT_TRUE(WaitForCompleted(1));
+-  fl_x11_vsync_wait(vsync, 2);
++  fl_vsync_wait(FL_VSYNC(vsync), 2);
+   EXPECT_TRUE(WaitForCompleted(2));
+ }
+ 
+@@ -146,8 +146,8 @@ TEST_F(FlX11VsyncTest, StopCompletesPendingRequest) {
+   g_autoptr(FlX11Vsync) vsync = CreateVsync();
+   ASSERT_NE(vsync, nullptr);
+ 
+-  fl_x11_vsync_wait(vsync, 1);
+-  fl_x11_vsync_stop(vsync);
++  fl_vsync_wait(FL_VSYNC(vsync), 1);
++  fl_vsync_stop(FL_VSYNC(vsync));
+ 
+   g_mutex_lock(&mutex);
+   EXPECT_EQ(completed, 1);
+@@ -159,8 +159,8 @@ TEST_F(FlX11VsyncTest, WaitAfterStop) {
+   g_autoptr(FlX11Vsync) vsync = CreateVsync();
+   ASSERT_NE(vsync, nullptr);
+ 
+-  fl_x11_vsync_stop(vsync);
+-  fl_x11_vsync_wait(vsync, 1);
++  fl_vsync_stop(FL_VSYNC(vsync));
++  fl_vsync_wait(FL_VSYNC(vsync), 1);
+ 
+   g_mutex_lock(&mutex);
+   EXPECT_EQ(completed, 1);

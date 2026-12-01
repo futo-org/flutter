@@ -1,0 +1,1481 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dec05eba <dec05eba@protonmail.com>
+Date: Fri, 20 Nov 2026 00:35:34 +0100
+Subject: [PATCH] Present Linux X11 frames through pixmaps
+
+On X11 the engine rendered with EGL, but every frame was read back to CPU
+memory with glReadPixels and re-uploaded into a GLX context for GTK to
+draw. Frames are now drawn into X11 pixmaps shared with OpenGL through
+EGLImage and painted by GTK with cairo-xlib, so they stay on the GPU and
+only EGL is used. The read back is kept as a fallback for drivers that
+can't render into pixmaps.
+---
+ .../src/flutter/shell/platform/linux/BUILD.gn |   5 +
+ .../shell/platform/linux/config/BUILD.gn      |   8 +
+ .../platform/linux/fl_compositor_opengl.cc    | 133 +++++---
+ .../platform/linux/fl_compositor_opengl.h     |  13 +
+ .../shell/platform/linux/fl_gl_fence.cc       |  11 +
+ .../shell/platform/linux/fl_gl_fence.h        |  11 +
+ .../platform/linux/fl_view_renderer_opengl.cc |  83 +++--
+ .../shell/platform/linux/fl_x11_pixmap.cc     | 172 ++++++++++
+ .../shell/platform/linux/fl_x11_pixmap.h      |  96 ++++++
+ .../platform/linux/fl_x11_pixmap_frame.cc     | 314 ++++++++++++++++++
+ .../platform/linux/fl_x11_pixmap_frame.h      |  94 ++++++
+ .../linux/fl_x11_pixmap_frame_test.cc         | 196 +++++++++++
+ .../platform/linux/testing/mock_epoxy.cc      |  40 +++
+ .../shell/platform/linux/testing/mock_epoxy.h |  11 +
+ 14 files changed, 1115 insertions(+), 72 deletions(-)
+ create mode 100644 engine/src/flutter/shell/platform/linux/fl_x11_pixmap.cc
+ create mode 100644 engine/src/flutter/shell/platform/linux/fl_x11_pixmap.h
+ create mode 100644 engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame.cc
+ create mode 100644 engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame.h
+ create mode 100644 engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame_test.cc
+
+diff --git a/engine/src/flutter/shell/platform/linux/BUILD.gn b/engine/src/flutter/shell/platform/linux/BUILD.gn
+index 8f9e79fd120..7c4a4c668e9 100644
+--- a/engine/src/flutter/shell/platform/linux/BUILD.gn
++++ b/engine/src/flutter/shell/platform/linux/BUILD.gn
+@@ -107,6 +107,8 @@ source_set("flutter_linux_sources") {
+     "//flutter/shell/platform/linux/config:gtk",
+     "//flutter/shell/platform/linux/config:wayland_client",
+     "//flutter/shell/platform/linux/config:wayland_egl",
++    "//flutter/shell/platform/linux/config:x11_xcb",
++    "//flutter/shell/platform/linux/config:xcb",
+   ]
+ 
+   public_configs = [ ":disable_warnings" ]
+@@ -186,6 +188,8 @@ source_set("flutter_linux_sources") {
+     "fl_wayland_display.cc",
+     "fl_window_monitor.cc",
+     "fl_window_state_monitor.cc",
++    "fl_x11_pixmap.cc",
++    "fl_x11_pixmap_frame.cc",
+   ]
+ 
+   # Set flag to stop headers being directly included (library users should not do this)
+@@ -291,6 +295,7 @@ executable("flutter_linux_unittests") {
+     "fl_wayland_display_test.cc",
+     "fl_window_monitor_test.cc",
+     "fl_window_state_monitor_test.cc",
++    "fl_x11_pixmap_frame_test.cc",
+     "testing/fl_mock_binary_messenger.cc",
+     "testing/fl_test.cc",
+     "testing/fl_test_gtk_logs.cc",
+diff --git a/engine/src/flutter/shell/platform/linux/config/BUILD.gn b/engine/src/flutter/shell/platform/linux/config/BUILD.gn
+index 48b3bf051da..1e8ec67e8c1 100644
+--- a/engine/src/flutter/shell/platform/linux/config/BUILD.gn
++++ b/engine/src/flutter/shell/platform/linux/config/BUILD.gn
+@@ -10,6 +10,14 @@ _pkg_configs = [
+     name = "x11"
+     package = "x11"
+   },
++  {
++    name = "x11_xcb"
++    package = "x11-xcb"
++  },
++  {
++    name = "xcb"
++    package = "xcb"
++  },
+   {
+     name = "gtk"
+     package = "gtk+-3.0"
+diff --git a/engine/src/flutter/shell/platform/linux/fl_compositor_opengl.cc b/engine/src/flutter/shell/platform/linux/fl_compositor_opengl.cc
+index 70aa92a9ec5..f4d37dba905 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_compositor_opengl.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_compositor_opengl.cc
+@@ -84,34 +84,70 @@ static void composite_layer(FlCompositorOpenGL* self,
+   glDrawArrays(GL_TRIANGLES, 0, 6);
+ }
+ 
++// OpenGL state changed when drawing with the compositor shader. All bindings
++// must be restored to their original values because Skia expects that its
++// bindings have not been altered.
++typedef struct {
++  GLint texture_binding;
++  GLint vao_binding;
++  GLint array_buffer_binding;
++  GLint read_framebuffer_binding;
++  GLint current_program;
++  GLboolean scissor_test;
++  GLboolean blend;
++  GLint src_rgb;
++  GLint src_alpha;
++  GLint dst_rgb;
++  GLint dst_alpha;
++  GLfloat clear_color[4];
++  GLint viewport[4];
++} SavedState;
++
++static void save_state(SavedState* state) {
++  glGetIntegerv(GL_TEXTURE_BINDING_2D, &state->texture_binding);
++  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &state->vao_binding);
++  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &state->array_buffer_binding);
++  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &state->read_framebuffer_binding);
++  glGetIntegerv(GL_CURRENT_PROGRAM, &state->current_program);
++  state->scissor_test = glIsEnabled(GL_SCISSOR_TEST);
++  state->blend = glIsEnabled(GL_BLEND);
++  glGetIntegerv(GL_BLEND_SRC_RGB, &state->src_rgb);
++  glGetIntegerv(GL_BLEND_SRC_ALPHA, &state->src_alpha);
++  glGetIntegerv(GL_BLEND_DST_RGB, &state->dst_rgb);
++  glGetIntegerv(GL_BLEND_DST_ALPHA, &state->dst_alpha);
++  glGetFloatv(GL_COLOR_CLEAR_VALUE, state->clear_color);
++  glGetIntegerv(GL_VIEWPORT, state->viewport);
++}
++
++static void set_enabled(GLenum cap, GLboolean enabled) {
++  if (enabled) {
++    glEnable(cap);
++  } else {
++    glDisable(cap);
++  }
++}
++
++static void restore_state(const SavedState* state) {
++  set_enabled(GL_BLEND, state->blend);
++  set_enabled(GL_SCISSOR_TEST, state->scissor_test);
++  glClearColor(state->clear_color[0], state->clear_color[1],
++               state->clear_color[2], state->clear_color[3]);
++  glBindTexture(GL_TEXTURE_2D, state->texture_binding);
++  glBindVertexArray(state->vao_binding);
++  glBindBuffer(GL_ARRAY_BUFFER, state->array_buffer_binding);
++  glBindFramebuffer(GL_READ_FRAMEBUFFER, state->read_framebuffer_binding);
++  glUseProgram(state->current_program);
++  glBlendFuncSeparate(state->src_rgb, state->dst_rgb, state->src_alpha,
++                      state->dst_alpha);
++  glViewport(state->viewport[0], state->viewport[1], state->viewport[2],
++             state->viewport[3]);
++}
++
+ void fl_compositor_opengl_composite_layers(FlCompositorOpenGL* self,
+                                            const FlutterLayer** layers,
+                                            size_t layers_count) {
+-  // Save bindings that are set by this function.  All bindings must be restored
+-  // to their original values because Skia expects that its bindings have not
+-  // been altered.
+-  GLint saved_texture_binding;
+-  glGetIntegerv(GL_TEXTURE_BINDING_2D, &saved_texture_binding);
+-  GLint saved_vao_binding;
+-  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &saved_vao_binding);
+-  GLint saved_array_buffer_binding;
+-  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &saved_array_buffer_binding);
+-  GLint saved_read_framebuffer_binding;
+-  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &saved_read_framebuffer_binding);
+-  GLint saved_current_program;
+-  glGetIntegerv(GL_CURRENT_PROGRAM, &saved_current_program);
+-  GLboolean saved_scissor_test = glIsEnabled(GL_SCISSOR_TEST);
+-  GLboolean saved_blend = glIsEnabled(GL_BLEND);
+-  GLint saved_src_rgb;
+-  glGetIntegerv(GL_BLEND_SRC_RGB, &saved_src_rgb);
+-  GLint saved_src_alpha;
+-  glGetIntegerv(GL_BLEND_SRC_ALPHA, &saved_src_alpha);
+-  GLint saved_dst_rgb;
+-  glGetIntegerv(GL_BLEND_DST_RGB, &saved_dst_rgb);
+-  GLint saved_dst_alpha;
+-  glGetIntegerv(GL_BLEND_DST_ALPHA, &saved_dst_alpha);
+-  GLfloat saved_clear_color[4] = {0.0, 0.0, 0.0, 0.0};
+-  glGetFloatv(GL_COLOR_CLEAR_VALUE, saved_clear_color);
++  SavedState state = {};
++  save_state(&state);
+ 
+   size_t width = layers_count > 0 ? layers[0]->size.width : 0;
+   size_t height = layers_count > 0 ? layers[0]->size.height : 0;
+@@ -170,26 +206,35 @@ void fl_compositor_opengl_composite_layers(FlCompositorOpenGL* self,
+ 
+   glDeleteVertexArrays(1, &vao);
+ 
+-  if (saved_blend) {
+-    glEnable(GL_BLEND);
+-  } else {
+-    glDisable(GL_BLEND);
+-  }
+-  if (saved_scissor_test) {
+-    glEnable(GL_SCISSOR_TEST);
+-  } else {
+-    glDisable(GL_SCISSOR_TEST);
+-  }
++  restore_state(&state);
++}
++
++void fl_compositor_opengl_draw_flipped(FlCompositorOpenGL* self,
++                                       FlFramebuffer* source) {
++  g_return_if_fail(FL_IS_COMPOSITOR_OPENGL(self));
++
++  SavedState state = {};
++  save_state(&state);
++
++  GLuint vao;
++  glGenVertexArrays(1, &vao);
++  glBindVertexArray(vao);
++
++  // The source is copied as is, rather than blended with what was there.
++  glDisable(GL_BLEND);
++  glDisable(GL_SCISSOR_TEST);
++
++  glViewport(0, 0, fl_framebuffer_get_width(source),
++             fl_framebuffer_get_height(source));
++  fl_compositor_opengl_shader_use(self->shader);
++  fl_compositor_opengl_shader_set_offset(self->shader, 0, 0);
++  fl_compositor_opengl_shader_set_scale(self->shader, 1, -1);
++  glBindTexture(GL_TEXTURE_2D, fl_framebuffer_get_texture_id(source));
++  glDrawArrays(GL_TRIANGLES, 0, 6);
++
++  glDeleteVertexArrays(1, &vao);
+ 
+-  glClearColor(saved_clear_color[0], saved_clear_color[1], saved_clear_color[2],
+-               saved_clear_color[3]);
+-  glBindTexture(GL_TEXTURE_2D, saved_texture_binding);
+-  glBindVertexArray(saved_vao_binding);
+-  glBindBuffer(GL_ARRAY_BUFFER, saved_array_buffer_binding);
+-  glBindFramebuffer(GL_READ_FRAMEBUFFER, saved_read_framebuffer_binding);
+-  glUseProgram(saved_current_program);
+-  glBlendFuncSeparate(saved_src_rgb, saved_dst_rgb, saved_src_alpha,
+-                      saved_dst_alpha);
++  restore_state(&state);
+ }
+ 
+ FlOpenGLManager* fl_compositor_opengl_get_opengl_manager(
+diff --git a/engine/src/flutter/shell/platform/linux/fl_compositor_opengl.h b/engine/src/flutter/shell/platform/linux/fl_compositor_opengl.h
+index 8639849b0c9..4d4037ec120 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_compositor_opengl.h
++++ b/engine/src/flutter/shell/platform/linux/fl_compositor_opengl.h
+@@ -76,6 +76,19 @@ void fl_compositor_opengl_composite_layers(FlCompositorOpenGL* compositor,
+                                            const FlutterLayer** layers,
+                                            size_t layers_count);
+ 
++/**
++ * fl_compositor_opengl_draw_flipped:
++ * @compositor: an #FlCompositorOpenGL.
++ * @source: the framebuffer to draw.
++ *
++ * Draws @source upside down into the OpenGL framebuffer bound to the current
++ * OpenGL context, which must be the same size. This converts between the bottom
++ * row first order OpenGL uses and the top row first order of other APIs. It is
++ * drawn rather than blitted so the framebuffers can have different formats.
++ */
++void fl_compositor_opengl_draw_flipped(FlCompositorOpenGL* compositor,
++                                       FlFramebuffer* source);
++
+ /**
+  * fl_compositor_opengl_get_frame_format:
+  * @layers: layers the frame is composited from.
+diff --git a/engine/src/flutter/shell/platform/linux/fl_gl_fence.cc b/engine/src/flutter/shell/platform/linux/fl_gl_fence.cc
+index a80b5565162..4a3a472b703 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_gl_fence.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_gl_fence.cc
+@@ -96,3 +96,14 @@ void fl_gl_fence_wait(FlGLFence* self) {
+ 
+   eglWaitSyncKHR(self->display, self->sync, 0);
+ }
++
++void fl_gl_fence_wait_for_completion(FlGLFence* self) {
++  g_return_if_fail(FL_IS_GL_FENCE(self));
++
++  // Nothing to wait for if the fence couldn't be created.
++  if (self->sync == EGL_NO_SYNC_KHR) {
++    return;
++  }
++
++  client_wait(self);
++}
+diff --git a/engine/src/flutter/shell/platform/linux/fl_gl_fence.h b/engine/src/flutter/shell/platform/linux/fl_gl_fence.h
+index d3e695f0cec..d46406a85ca 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_gl_fence.h
++++ b/engine/src/flutter/shell/platform/linux/fl_gl_fence.h
+@@ -56,6 +56,17 @@ FlGLFence* fl_gl_fence_new(FlOpenGLManager* opengl_manager);
+  */
+ void fl_gl_fence_wait(FlGLFence* fence);
+ 
++/**
++ * fl_gl_fence_wait_for_completion:
++ * @fence: an #FlGLFence.
++ *
++ * Blocks the calling thread until @fence is reached. Requires a context on the
++ * same display to be current, but unlike fl_gl_fence_wait() it doesn't have to
++ * be the context that uses the rendering, so this can be used when the
++ * rendering is going to be used outside of OpenGL, e.g. by the X server.
++ */
++void fl_gl_fence_wait_for_completion(FlGLFence* fence);
++
+ G_END_DECLS
+ 
+ #endif  // FLUTTER_SHELL_PLATFORM_LINUX_FL_GL_FENCE_H_
+diff --git a/engine/src/flutter/shell/platform/linux/fl_view_renderer_opengl.cc b/engine/src/flutter/shell/platform/linux/fl_view_renderer_opengl.cc
+index f0c973de019..79ea0d1a2a0 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_view_renderer_opengl.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_view_renderer_opengl.cc
+@@ -9,6 +9,7 @@
+ #include "flutter/shell/platform/linux/fl_opengl_frame.h"
+ #include "flutter/shell/platform/linux/fl_opengl_manager.h"
+ #include "flutter/shell/platform/linux/fl_task_runner.h"
++#include "flutter/shell/platform/linux/fl_x11_pixmap_frame.h"
+ 
+ // Maximum time to wait for a frame to be ready before giving up and rendering.
+ static constexpr gint64 kRenderTimeoutMicroseconds = 100000;  // 100ms
+@@ -22,15 +23,20 @@ struct _FlViewRendererOpenGL {
+   // TRUE if the view size should be controlled by Flutter.
+   gboolean sized_to_content;
+ 
+-  // Rendering context for OpenGL.
+-  GdkGLContext* render_context;
+-
+   // Combines layers into frame.
+   FlCompositorOpenGL* compositor;
+ 
+-  // Manages the framebuffer the current frame is composited into.
++  // Holds the current frame in X11 pixmaps, so it stays on the GPU. NULL if
++  // pixmaps can't be used, then [frame] is used instead.
++  FlX11PixmapFrame* pixmap_frame;
++
++  // Holds the current frame in CPU memory, so it can be drawn with
++  // [render_context].
+   FlOpenGLFrame* frame;
+ 
++  // Rendering context for OpenGL, used to draw [frame].
++  GdkGLContext* render_context;
++
+   // Task runner to wait for frames on.
+   FlTaskRunner* task_runner;
+ 
+@@ -47,7 +53,9 @@ G_DEFINE_TYPE(FlViewRendererOpenGL,
+ static void get_frame_size(FlViewRendererOpenGL* self,
+                            size_t* width,
+                            size_t* height) {
+-  if (self->frame != nullptr) {
++  if (self->pixmap_frame != nullptr) {
++    fl_x11_pixmap_frame_get_size(self->pixmap_frame, width, height);
++  } else if (self->frame != nullptr) {
+     fl_opengl_frame_get_size(self->frame, width, height);
+   } else {
+     *width = 0;
+@@ -113,27 +121,40 @@ static void wait_for_frame(FlViewRendererOpenGL* self,
+   }
+ }
+ 
+-// Implements GtkWidget::realize.
+-static void fl_view_renderer_opengl_realize(GtkWidget* widget) {
+-  FlViewRendererOpenGL* self = FL_VIEW_RENDERER_OPENGL(widget);
+-
+-  GTK_WIDGET_CLASS(fl_view_renderer_opengl_parent_class)->realize(widget);
+-
++// Sets up drawing frames by reading them back into CPU memory and drawing them
++// with a GTK OpenGL context. Returns FALSE if the context can't be created.
++static gboolean setup_cpu_frame(FlViewRendererOpenGL* self) {
+   g_autoptr(GError) error = nullptr;
+   self->render_context = gdk_window_create_gl_context(
+       gtk_widget_get_window(GTK_WIDGET(self)), &error);
+   if (self->render_context == nullptr) {
+     g_warning("Failed to create OpenGL context: %s", error->message);
+-    return;
++    return FALSE;
+   }
+ 
+   if (!gdk_gl_context_realize(self->render_context, &error)) {
+     g_warning("Failed to realize OpenGL context: %s", error->message);
+     g_clear_object(&self->render_context);
+-    return;
++    return FALSE;
+   }
+ 
+   self->frame = fl_opengl_frame_new();
++  return TRUE;
++}
++
++// Implements GtkWidget::realize.
++static void fl_view_renderer_opengl_realize(GtkWidget* widget) {
++  FlViewRendererOpenGL* self = FL_VIEW_RENDERER_OPENGL(widget);
++
++  GTK_WIDGET_CLASS(fl_view_renderer_opengl_parent_class)->realize(widget);
++
++  self->pixmap_frame =
++      fl_x11_pixmap_frame_new(fl_engine_get_opengl_manager(self->engine),
++                              gtk_widget_get_display(widget));
++  if (self->pixmap_frame == nullptr && !setup_cpu_frame(self)) {
++    return;
++  }
++
+   self->task_runner =
+       FL_TASK_RUNNER(g_object_ref(fl_engine_get_task_runner(self->engine)));
+   self->compositor =
+@@ -167,21 +188,21 @@ static gboolean fl_view_renderer_opengl_draw(GtkWidget* widget, cairo_t* cr) {
+     wait_for_frame(self, window, scale_factor);
+   }
+ 
+-  // The frame is drawn from an OpenGL texture, so make a context current that
+-  // can access it. This is deliberately not cleared once the frame is drawn -
+-  // GTK makes the context it needs current before using OpenGL but doesn't
+-  // check that this succeeded, and then uses whatever context is current. If
+-  // that is nothing it dereferences NULL and crashes.
+-  //
+-  // Leaving this context current gives GTK one to fall back on. It is created
+-  // on the same window and shares with the context GTK would have used itself,
+-  // so GTK can safely draw with it.
+-  if (self->render_context != nullptr) {
++  gboolean result = FALSE;
++  if (self->pixmap_frame != nullptr) {
++    result = fl_x11_pixmap_frame_draw(self->pixmap_frame, cr, scale_factor);
++  } else if (self->frame != nullptr) {
++    // The frame is drawn from an OpenGL texture, so make a context current that
++    // can access it. This is deliberately not cleared once the frame is drawn -
++    // GTK makes the context it needs current before using OpenGL but doesn't
++    // check that this succeeded, and then uses whatever context is current. If
++    // that is nothing it dereferences NULL and crashes.
++    //
++    // Leaving this context current gives GTK one to fall back on. It is created
++    // on the same window and shares with the context GTK would have used
++    // itself, so GTK can safely draw with it.
+     gdk_gl_context_make_current(self->render_context);
+-  }
+ 
+-  gboolean result = FALSE;
+-  if (self->frame != nullptr) {
+     size_t width = gdk_window_get_width(window) * scale_factor;
+     size_t height = gdk_window_get_height(window) * scale_factor;
+     result = fl_opengl_frame_draw(self->frame, cr, window, scale_factor, width,
+@@ -206,8 +227,13 @@ static void fl_view_renderer_opengl_present_layers(FlViewRenderer* renderer,
+   }
+ 
+   g_mutex_lock(&self->frame_mutex);
+-  fl_opengl_frame_composite(self->frame, self->compositor, layers,
+-                            layers_count);
++  if (self->pixmap_frame != nullptr) {
++    fl_x11_pixmap_frame_composite(self->pixmap_frame, self->compositor, layers,
++                                  layers_count);
++  } else {
++    fl_opengl_frame_composite(self->frame, self->compositor, layers,
++                              layers_count);
++  }
+   g_mutex_unlock(&self->frame_mutex);
+ 
+   // Wake up the GTK thread if it is waiting for this frame.
+@@ -237,6 +263,7 @@ static void fl_view_renderer_opengl_finalize(GObject* object) {
+   // holds a strong reference on the view (and thus this renderer) while
+   // presenting.
+   g_clear_object(&self->compositor);
++  g_clear_object(&self->pixmap_frame);
+   g_clear_object(&self->frame);
+ 
+   G_OBJECT_CLASS(fl_view_renderer_opengl_parent_class)->finalize(object);
+diff --git a/engine/src/flutter/shell/platform/linux/fl_x11_pixmap.cc b/engine/src/flutter/shell/platform/linux/fl_x11_pixmap.cc
+new file mode 100644
+index 00000000000..9a2ce29893c
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/fl_x11_pixmap.cc
+@@ -0,0 +1,172 @@
++// Copyright 2013 The Flutter Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "flutter/shell/platform/linux/fl_x11_pixmap.h"
++
++#include <epoxy/egl.h>
++
++static constexpr uint8_t kDepth = 32;
++
++struct _FlX11Pixmap {
++  GObject parent_instance;
++
++  xcb_connection_t* connection;
++  EGLDisplay egl_display;
++
++  size_t width;
++  size_t height;
++
++  // X11 pixmap and the EGLImage that shares its memory with OpenGL.
++  xcb_pixmap_t xid;
++  EGLImageKHR image;
++
++  // OpenGL texture using the image, and the framebuffer that renders into it.
++  GLuint texture_id;
++  GLuint framebuffer_id;
++
++  // Context the framebuffer was made in. Unlike textures, framebuffers are not
++  // shared between contexts.
++  EGLContext context;
++};
++
++G_DEFINE_TYPE(FlX11Pixmap, fl_x11_pixmap, G_TYPE_OBJECT)
++
++static void fl_x11_pixmap_dispose(GObject* object) {
++  FlX11Pixmap* self = FL_X11_PIXMAP(object);
++
++  // In any other context the name may belong to another framebuffer. The
++  // framebuffer is released with its context in that case.
++  if (self->framebuffer_id != 0 && eglGetCurrentContext() == self->context) {
++    glDeleteFramebuffers(1, &self->framebuffer_id);
++  }
++  self->framebuffer_id = 0;
++  if (self->texture_id != 0) {
++    glDeleteTextures(1, &self->texture_id);
++    self->texture_id = 0;
++  }
++  if (self->image != EGL_NO_IMAGE_KHR) {
++    eglDestroyImageKHR(self->egl_display, self->image);
++    self->image = EGL_NO_IMAGE_KHR;
++  }
++  if (self->xid != XCB_NONE) {
++    xcb_free_pixmap(self->connection, self->xid);
++    xcb_flush(self->connection);
++    self->xid = XCB_NONE;
++  }
++
++  G_OBJECT_CLASS(fl_x11_pixmap_parent_class)->dispose(object);
++}
++
++static void fl_x11_pixmap_class_init(FlX11PixmapClass* klass) {
++  G_OBJECT_CLASS(klass)->dispose = fl_x11_pixmap_dispose;
++}
++
++static void fl_x11_pixmap_init(FlX11Pixmap* self) {
++  self->xid = XCB_NONE;
++  self->image = EGL_NO_IMAGE_KHR;
++  self->context = EGL_NO_CONTEXT;
++}
++
++static GLuint create_texture(EGLImageKHR image) {
++  GLint saved_texture_binding;
++  glGetIntegerv(GL_TEXTURE_BINDING_2D, &saved_texture_binding);
++
++  GLuint texture_id;
++  glGenTextures(1, &texture_id);
++  glBindTexture(GL_TEXTURE_2D, texture_id);
++  glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++
++  glBindTexture(GL_TEXTURE_2D, saved_texture_binding);
++
++  return texture_id;
++}
++
++// Creates a framebuffer rendering into @texture_id, or returns 0 if the driver
++// can't render into it.
++static GLuint create_framebuffer(GLuint texture_id) {
++  GLint saved_framebuffer_binding;
++  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &saved_framebuffer_binding);
++
++  GLuint framebuffer_id;
++  glGenFramebuffers(1, &framebuffer_id);
++  glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_id);
++  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
++                         texture_id, 0);
++  GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++
++  glBindFramebuffer(GL_FRAMEBUFFER, saved_framebuffer_binding);
++
++  if (status != GL_FRAMEBUFFER_COMPLETE) {
++    glDeleteFramebuffers(1, &framebuffer_id);
++    return 0;
++  }
++
++  return framebuffer_id;
++}
++
++FlX11Pixmap* fl_x11_pixmap_new(xcb_connection_t* connection,
++                               xcb_drawable_t drawable,
++                               EGLDisplay egl_display,
++                               size_t width,
++                               size_t height) {
++  g_return_val_if_fail(connection != nullptr, nullptr);
++
++  if (!epoxy_has_gl_extension("GL_OES_EGL_image")) {
++    g_warning("Unable to share X11 pixmaps with OpenGL, no GL_OES_EGL_image");
++    return nullptr;
++  }
++
++  g_autoptr(FlX11Pixmap) self =
++      FL_X11_PIXMAP(g_object_new(fl_x11_pixmap_get_type(), nullptr));
++  self->connection = connection;
++  self->egl_display = egl_display;
++  self->width = width;
++  self->height = height;
++
++  self->xid = xcb_generate_id(connection);
++  xcb_create_pixmap(connection, kDepth, self->xid, drawable, width, height);
++
++  const EGLint image_attributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE,
++                                     EGL_NONE};
++  self->image = eglCreateImageKHR(
++      egl_display, EGL_NO_CONTEXT, EGL_NATIVE_PIXMAP_KHR,
++      reinterpret_cast<EGLClientBuffer>(static_cast<uintptr_t>(self->xid)),
++      image_attributes);
++  if (self->image == EGL_NO_IMAGE_KHR) {
++    g_warning("Failed to create EGLImage for X11 pixmap");
++    return nullptr;
++  }
++
++  self->texture_id = create_texture(self->image);
++  self->framebuffer_id = create_framebuffer(self->texture_id);
++  self->context = eglGetCurrentContext();
++  if (self->framebuffer_id == 0) {
++    g_warning("Unable to render into X11 pixmap with OpenGL");
++    return nullptr;
++  }
++
++  return FL_X11_PIXMAP(g_steal_pointer(&self));
++}
++
++xcb_pixmap_t fl_x11_pixmap_get_xid(FlX11Pixmap* self) {
++  g_return_val_if_fail(FL_IS_X11_PIXMAP(self), XCB_NONE);
++  return self->xid;
++}
++
++GLuint fl_x11_pixmap_get_framebuffer_id(FlX11Pixmap* self) {
++  g_return_val_if_fail(FL_IS_X11_PIXMAP(self), 0);
++  return self->framebuffer_id;
++}
++
++size_t fl_x11_pixmap_get_width(FlX11Pixmap* self) {
++  g_return_val_if_fail(FL_IS_X11_PIXMAP(self), 0);
++  return self->width;
++}
++
++size_t fl_x11_pixmap_get_height(FlX11Pixmap* self) {
++  g_return_val_if_fail(FL_IS_X11_PIXMAP(self), 0);
++  return self->height;
++}
+diff --git a/engine/src/flutter/shell/platform/linux/fl_x11_pixmap.h b/engine/src/flutter/shell/platform/linux/fl_x11_pixmap.h
+new file mode 100644
+index 00000000000..89df5000893
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/fl_x11_pixmap.h
+@@ -0,0 +1,96 @@
++// Copyright 2013 The Flutter Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef FLUTTER_SHELL_PLATFORM_LINUX_FL_X11_PIXMAP_H_
++#define FLUTTER_SHELL_PLATFORM_LINUX_FL_X11_PIXMAP_H_
++
++#include <epoxy/gl.h>
++#include <glib-object.h>
++#include <xcb/xcb.h>
++
++#include "flutter/shell/platform/linux/fl_opengl_manager.h"
++
++G_BEGIN_DECLS
++
++G_DECLARE_FINAL_TYPE(FlX11Pixmap, fl_x11_pixmap, FL, X11_PIXMAP, GObject)
++
++/**
++ * FlX11Pixmap:
++ *
++ * #FlX11Pixmap is an X11 pixmap that can be rendered into with OpenGL. The
++ * pixmap memory is shared with OpenGL through an EGLImage, so frames rendered
++ * into it can be drawn by the X server without being copied through CPU
++ * memory.
++ *
++ * The pixmap has a depth of 32 bits, so it keeps the alpha channel of the
++ * frame. Its rows are stored top first, as X11 does, which is upside down
++ * compared to OpenGL.
++ */
++
++/**
++ * fl_x11_pixmap_new:
++ * @connection: the XCB connection to create the pixmap on.
++ * @drawable: a drawable on the screen to create the pixmap for.
++ * @egl_display: the EGL display for @connection.
++ * @width: width in pixels.
++ * @height: height in pixels.
++ *
++ * Creates a new pixmap and an OpenGL framebuffer that renders into it. Requires
++ * an OpenGL context on @egl_display to be current, and has to be released with
++ * a context sharing resources with it current. OpenGL doesn't share
++ * framebuffers between contexts, so if that isn't the context it was created in
++ * the framebuffer is only released with that context.
++ *
++ * Returns: (transfer full) (allow-none): a new #FlX11Pixmap, or %NULL if the
++ * pixmap can't be shared with OpenGL.
++ */
++FlX11Pixmap* fl_x11_pixmap_new(xcb_connection_t* connection,
++                               xcb_drawable_t drawable,
++                               EGLDisplay egl_display,
++                               size_t width,
++                               size_t height);
++
++/**
++ * fl_x11_pixmap_get_xid:
++ * @pixmap: an #FlX11Pixmap.
++ *
++ * Gets the X11 ID of the pixmap.
++ *
++ * Returns: an X11 pixmap ID.
++ */
++xcb_pixmap_t fl_x11_pixmap_get_xid(FlX11Pixmap* pixmap);
++
++/**
++ * fl_x11_pixmap_get_framebuffer_id:
++ * @pixmap: an #FlX11Pixmap.
++ *
++ * Gets the OpenGL framebuffer that renders into the pixmap.
++ *
++ * Returns: an OpenGL framebuffer ID.
++ */
++GLuint fl_x11_pixmap_get_framebuffer_id(FlX11Pixmap* pixmap);
++
++/**
++ * fl_x11_pixmap_get_width:
++ * @pixmap: an #FlX11Pixmap.
++ *
++ * Gets the width of the pixmap.
++ *
++ * Returns: width in pixels.
++ */
++size_t fl_x11_pixmap_get_width(FlX11Pixmap* pixmap);
++
++/**
++ * fl_x11_pixmap_get_height:
++ * @pixmap: an #FlX11Pixmap.
++ *
++ * Gets the height of the pixmap.
++ *
++ * Returns: height in pixels.
++ */
++size_t fl_x11_pixmap_get_height(FlX11Pixmap* pixmap);
++
++G_END_DECLS
++
++#endif  // FLUTTER_SHELL_PLATFORM_LINUX_FL_X11_PIXMAP_H_
+diff --git a/engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame.cc b/engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame.cc
+new file mode 100644
+index 00000000000..910b4ac0711
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame.cc
+@@ -0,0 +1,314 @@
++// Copyright 2013 The Flutter Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "flutter/shell/platform/linux/fl_x11_pixmap_frame.h"
++
++#include <X11/Xlib-xcb.h>
++#include <cairo-xlib.h>
++#include <epoxy/egl.h>
++#include <gdk/gdkx.h>
++
++#include <cstdlib>
++
++#include "flutter/shell/platform/linux/fl_framebuffer.h"
++#include "flutter/shell/platform/linux/fl_gl_fence.h"
++#include "flutter/shell/platform/linux/fl_x11_pixmap.h"
++
++static constexpr gint kNoFrame = -1;
++
++// The X11 connection of the display, which both threads use.
++typedef struct {
++  // Used by the GTK thread to draw the pixmaps with cairo.
++  Display* xdisplay;
++
++  // Used by the raster thread to create pixmaps, as unlike Xlib it is thread
++  // safe.
++  xcb_connection_t* connection;
++
++  // Root window of the screen the pixmaps are created for.
++  xcb_window_t root;
++
++  // Visual matching the depth of the pixmaps, used to draw them.
++  Visual* visual;
++} X11Connection;
++
++struct _FlX11PixmapFrame {
++  GObject parent_instance;
++
++  FlOpenGLManager* opengl_manager;
++
++  X11Connection x11;
++
++  // Framebuffer the layers are composited into before the frame is drawn into a
++  // pixmap. This matches the format the engine rendered with, which the pixmaps
++  // may not, see fl_compositor_opengl_get_frame_format().
++  FlFramebuffer* framebuffer;
++
++  // Pixmaps frames are drawn into in turn.
++  FlX11Pixmap* pixmaps[2];
++
++  // Index in [pixmaps] of the current frame, or kNoFrame if there is none.
++  gint current;
++
++  // Reached once the current frame has finished rendering, or NULL if it has.
++  FlGLFence* fence;
++};
++
++G_DEFINE_TYPE(FlX11PixmapFrame, fl_x11_pixmap_frame, G_TYPE_OBJECT)
++
++static EGLDisplay get_egl_display(FlX11PixmapFrame* self) {
++  return fl_opengl_manager_get_display(self->opengl_manager);
++}
++
++static FlX11Pixmap* create_pixmap(FlX11PixmapFrame* self,
++                                  size_t width,
++                                  size_t height) {
++  return fl_x11_pixmap_new(self->x11.connection, self->x11.root,
++                           get_egl_display(self), width, height);
++}
++
++// Checks the driver can render into pixmaps by making one.
++static gboolean can_render_into_pixmaps(FlX11PixmapFrame* self) {
++  if (!fl_opengl_manager_make_platform_current(self->opengl_manager)) {
++    return FALSE;
++  }
++
++  // Released while the context it was made with is current.
++  FlX11Pixmap* pixmap = create_pixmap(self, 1, 1);
++  gboolean result = pixmap != nullptr;
++  g_clear_object(&pixmap);
++
++  fl_opengl_manager_clear_current(self->opengl_manager);
++
++  return result;
++}
++
++// Blocks until the X server has processed all requests sent before now.
++static void sync_x_server(FlX11PixmapFrame* self) {
++  free(xcb_get_input_focus_reply(self->x11.connection,
++                                 xcb_get_input_focus(self->x11.connection),
++                                 nullptr));
++}
++
++// Gets the pixmap at @index ready for a frame of the given size to be drawn
++// into it.
++static gboolean prepare_pixmap(FlX11PixmapFrame* self,
++                               gint index,
++                               size_t width,
++                               size_t height) {
++  FlX11Pixmap* pixmap = self->pixmaps[index];
++  if (pixmap != nullptr && fl_x11_pixmap_get_width(pixmap) == width &&
++      fl_x11_pixmap_get_height(pixmap) == height) {
++    // GTK may have drawn the previous frame in this pixmap; the X server has to
++    // have processed that before the pixmap is overwritten.
++    sync_x_server(self);
++    return TRUE;
++  }
++
++  g_clear_object(&self->pixmaps[index]);
++  self->pixmaps[index] = create_pixmap(self, width, height);
++  return self->pixmaps[index] != nullptr;
++}
++
++// Drops the current frame and the resources it uses. Must be called with an
++// OpenGL context current.
++static void clear_frame(FlX11PixmapFrame* self) {
++  g_clear_object(&self->fence);
++  g_clear_object(&self->pixmaps[0]);
++  g_clear_object(&self->pixmaps[1]);
++  g_clear_object(&self->framebuffer);
++  self->current = kNoFrame;
++}
++
++static void fl_x11_pixmap_frame_dispose(GObject* object) {
++  FlX11PixmapFrame* self = FL_X11_PIXMAP_FRAME(object);
++
++  // Releasing the frame needs a context that shares resources with the engine,
++  // and libepoxy needs one to find the EGL functions. The raster thread can
++  // release the renderer, in which case the engine context is already current.
++  if (self->opengl_manager != nullptr) {
++    gboolean needs_context = eglGetCurrentContext() == EGL_NO_CONTEXT;
++    if (needs_context) {
++      fl_opengl_manager_make_platform_current(self->opengl_manager);
++    }
++    clear_frame(self);
++    if (needs_context) {
++      fl_opengl_manager_clear_current(self->opengl_manager);
++    }
++  }
++  g_clear_object(&self->opengl_manager);
++
++  G_OBJECT_CLASS(fl_x11_pixmap_frame_parent_class)->dispose(object);
++}
++
++static void fl_x11_pixmap_frame_class_init(FlX11PixmapFrameClass* klass) {
++  G_OBJECT_CLASS(klass)->dispose = fl_x11_pixmap_frame_dispose;
++}
++
++static void fl_x11_pixmap_frame_init(FlX11PixmapFrame* self) {
++  self->current = kNoFrame;
++}
++
++FlX11PixmapFrame* fl_x11_pixmap_frame_new(FlOpenGLManager* opengl_manager,
++                                          GdkDisplay* display) {
++  g_return_val_if_fail(FL_IS_OPENGL_MANAGER(opengl_manager), nullptr);
++  g_return_val_if_fail(GDK_IS_DISPLAY(display), nullptr);
++
++  if (!GDK_IS_X11_DISPLAY(display)) {
++    return nullptr;
++  }
++
++  EGLDisplay egl_display = fl_opengl_manager_get_display(opengl_manager);
++  if (egl_display == EGL_NO_DISPLAY ||
++      !epoxy_has_egl_extension(egl_display, "EGL_KHR_image_pixmap")) {
++    return nullptr;
++  }
++
++  // The pixmaps keep the alpha channel of the frame, so they need a visual with
++  // one to be drawn.
++  GdkScreen* screen = gdk_display_get_default_screen(display);
++  GdkVisual* visual = gdk_screen_get_rgba_visual(screen);
++  if (visual == nullptr) {
++    return nullptr;
++  }
++
++  g_autoptr(FlX11PixmapFrame) self = FL_X11_PIXMAP_FRAME(
++      g_object_new(fl_x11_pixmap_frame_get_type(), nullptr));
++  self->opengl_manager = FL_OPENGL_MANAGER(g_object_ref(opengl_manager));
++  self->x11.xdisplay = gdk_x11_display_get_xdisplay(display);
++  self->x11.connection = XGetXCBConnection(self->x11.xdisplay);
++  self->x11.root = gdk_x11_window_get_xid(gdk_screen_get_root_window(screen));
++  self->x11.visual = gdk_x11_visual_get_xvisual(visual);
++
++  if (!can_render_into_pixmaps(self)) {
++    return nullptr;
++  }
++
++  return FL_X11_PIXMAP_FRAME(g_steal_pointer(&self));
++}
++
++void fl_x11_pixmap_frame_composite(FlX11PixmapFrame* self,
++                                   FlCompositorOpenGL* compositor,
++                                   const FlutterLayer** layers,
++                                   size_t layers_count) {
++  g_return_if_fail(FL_IS_X11_PIXMAP_FRAME(self));
++
++  size_t width, height;
++  if (layers_count > 0) {
++    width = layers[0]->size.width;
++    height = layers[0]->size.height;
++  } else if (self->framebuffer != nullptr) {
++    // A frame with nothing to rasterize, e.g. everything painted was fully
++    // transparent, has no layers and so no size. Keep the current size so the
++    // frame is still drawn (showing the view background) rather than skipped -
++    // the contents are cleared when the layers are composited below.
++    width = fl_framebuffer_get_width(self->framebuffer);
++    height = fl_framebuffer_get_height(self->framebuffer);
++  } else {
++    // Nothing has been rendered yet, so there is nothing to clear.
++    return;
++  }
++
++  // A zero-sized layer has no content to show.
++  if (width == 0 || height == 0) {
++    clear_frame(self);
++    return;
++  }
++
++  GLint saved_draw_framebuffer_binding;
++  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &saved_draw_framebuffer_binding);
++  GLint saved_read_framebuffer_binding;
++  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &saved_read_framebuffer_binding);
++
++  if (self->framebuffer == nullptr ||
++      fl_framebuffer_get_width(self->framebuffer) != width ||
++      fl_framebuffer_get_height(self->framebuffer) != height) {
++    GLint general_format =
++        fl_compositor_opengl_get_frame_format(layers, layers_count);
++    g_clear_object(&self->framebuffer);
++    self->framebuffer =
++        fl_framebuffer_new(general_format, width, height, FALSE);
++  }
++
++  gint next = self->current == 0 ? 1 : 0;
++  gboolean have_pixmap = prepare_pixmap(self, next, width, height);
++  if (have_pixmap) {
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,
++                      fl_framebuffer_get_id(self->framebuffer));
++    fl_compositor_opengl_composite_layers(compositor, layers, layers_count);
++
++    // OpenGL stores the bottom row first and X11 the top row first.
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,
++                      fl_x11_pixmap_get_framebuffer_id(self->pixmaps[next]));
++    fl_compositor_opengl_draw_flipped(compositor, self->framebuffer);
++  }
++
++  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, saved_draw_framebuffer_binding);
++  glBindFramebuffer(GL_READ_FRAMEBUFFER, saved_read_framebuffer_binding);
++
++  if (!have_pixmap) {
++    clear_frame(self);
++    return;
++  }
++
++  // GTK has the X server draw the pixmap, and the X server doesn't know when
++  // OpenGL has finished rendering into it.
++  g_clear_object(&self->fence);
++  if (fl_compositor_opengl_can_fence(compositor)) {
++    self->fence = fl_gl_fence_new(self->opengl_manager);
++  } else {
++    glFinish();
++  }
++
++  self->current = next;
++}
++
++void fl_x11_pixmap_frame_get_size(FlX11PixmapFrame* self,
++                                  size_t* width,
++                                  size_t* height) {
++  g_return_if_fail(FL_IS_X11_PIXMAP_FRAME(self));
++
++  if (self->current != kNoFrame) {
++    *width = fl_x11_pixmap_get_width(self->pixmaps[self->current]);
++    *height = fl_x11_pixmap_get_height(self->pixmaps[self->current]);
++  } else {
++    *width = 0;
++    *height = 0;
++  }
++}
++
++gboolean fl_x11_pixmap_frame_draw(FlX11PixmapFrame* self,
++                                  cairo_t* cr,
++                                  gint scale_factor) {
++  g_return_val_if_fail(FL_IS_X11_PIXMAP_FRAME(self), FALSE);
++
++  if (self->current == kNoFrame) {
++    return FALSE;
++  }
++
++  // libepoxy finds the EGL fence functions through the current context, so one
++  // has to be current even though the waiting is done by this thread.
++  if (self->fence != nullptr) {
++    fl_opengl_manager_make_platform_current(self->opengl_manager);
++    fl_gl_fence_wait_for_completion(self->fence);
++    g_clear_object(&self->fence);
++    fl_opengl_manager_clear_current(self->opengl_manager);
++  }
++
++  // GTK draws windows with Xlib surfaces, so this is done by the X server.
++  FlX11Pixmap* pixmap = self->pixmaps[self->current];
++  cairo_surface_t* surface = cairo_xlib_surface_create(
++      self->x11.xdisplay, fl_x11_pixmap_get_xid(pixmap), self->x11.visual,
++      fl_x11_pixmap_get_width(pixmap), fl_x11_pixmap_get_height(pixmap));
++
++  cairo_save(cr);
++  cairo_scale(cr, 1.0 / scale_factor, 1.0 / scale_factor);
++  cairo_set_source_surface(cr, surface, 0, 0);
++  cairo_paint(cr);
++  cairo_restore(cr);
++
++  cairo_surface_destroy(surface);
++
++  return TRUE;
++}
+diff --git a/engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame.h b/engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame.h
+new file mode 100644
+index 00000000000..b7d8a64cd7f
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame.h
+@@ -0,0 +1,94 @@
++// Copyright 2013 The Flutter Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef FLUTTER_SHELL_PLATFORM_LINUX_FL_X11_PIXMAP_FRAME_H_
++#define FLUTTER_SHELL_PLATFORM_LINUX_FL_X11_PIXMAP_FRAME_H_
++
++#include <gtk/gtk.h>
++
++#include "flutter/shell/platform/embedder/embedder.h"
++#include "flutter/shell/platform/linux/fl_compositor_opengl.h"
++#include "flutter/shell/platform/linux/fl_opengl_manager.h"
++
++G_BEGIN_DECLS
++
++G_DECLARE_FINAL_TYPE(FlX11PixmapFrame,
++                     fl_x11_pixmap_frame,
++                     FL,
++                     X11_PIXMAP_FRAME,
++                     GObject)
++
++/**
++ * FlX11PixmapFrame:
++ *
++ * #FlX11PixmapFrame holds the rendered frame of a view in X11 pixmaps, which
++ * GTK draws with the X server. The frame stays on the GPU the whole way, so
++ * unlike #FlOpenGLFrame it isn't copied through CPU memory, and GTK doesn't
++ * need an OpenGL context (GLX) to draw it.
++ *
++ * Frames are drawn into two pixmaps in turn, so a frame can be rendered while
++ * GTK draws the previous one. This object is not thread safe, the caller is
++ * responsible for synchronizing access to it.
++ */
++
++/**
++ * fl_x11_pixmap_frame_new:
++ * @opengl_manager: the #FlOpenGLManager the engine renders with.
++ * @display: the #GdkDisplay the frame is drawn on.
++ *
++ * Creates an object to hold frames in X11 pixmaps. Must be called on the GTK
++ * thread.
++ *
++ * Returns: (transfer full) (allow-none): a new #FlX11PixmapFrame, or %NULL if
++ * @display is not an X11 display or the driver can't render into pixmaps.
++ */
++FlX11PixmapFrame* fl_x11_pixmap_frame_new(FlOpenGLManager* opengl_manager,
++                                          GdkDisplay* display);
++
++/**
++ * fl_x11_pixmap_frame_composite:
++ * @frame: an #FlX11PixmapFrame.
++ * @compositor: the #FlCompositorOpenGL to composite with.
++ * @layers: layers to composite.
++ * @layers_count: number of layers.
++ *
++ * Composites @layers into the next pixmap and makes it the current frame. Must
++ * be called with the engine's rendering context current.
++ */
++void fl_x11_pixmap_frame_composite(FlX11PixmapFrame* frame,
++                                   FlCompositorOpenGL* compositor,
++                                   const FlutterLayer** layers,
++                                   size_t layers_count);
++
++/**
++ * fl_x11_pixmap_frame_get_size:
++ * @frame: an #FlX11PixmapFrame.
++ * @width: (out): location for the width in pixels.
++ * @height: (out): location for the height in pixels.
++ *
++ * Gets the size of the current frame in pixels. The size is zero if no frame
++ * has been composited yet.
++ */
++void fl_x11_pixmap_frame_get_size(FlX11PixmapFrame* frame,
++                                  size_t* width,
++                                  size_t* height);
++
++/**
++ * fl_x11_pixmap_frame_draw:
++ * @frame: an #FlX11PixmapFrame.
++ * @cr: the Cairo context to draw into.
++ * @scale_factor: the window scale factor.
++ *
++ * Draws the current frame into @cr, blending it over what is already there.
++ * Must be called on the GTK thread.
++ *
++ * Returns: %TRUE if a frame was drawn.
++ */
++gboolean fl_x11_pixmap_frame_draw(FlX11PixmapFrame* frame,
++                                  cairo_t* cr,
++                                  gint scale_factor);
++
++G_END_DECLS
++
++#endif  // FLUTTER_SHELL_PLATFORM_LINUX_FL_X11_PIXMAP_FRAME_H_
+diff --git a/engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame_test.cc b/engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame_test.cc
+new file mode 100644
+index 00000000000..313069da8f8
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/fl_x11_pixmap_frame_test.cc
+@@ -0,0 +1,196 @@
++// Copyright 2013 The Flutter Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "flutter/shell/platform/linux/fl_x11_pixmap_frame.h"
++
++#include "gtest/gtest.h"
++
++#include "flutter/shell/platform/linux/fl_framebuffer.h"
++#include "flutter/shell/platform/linux/testing/linux_test.h"
++#include "flutter/shell/platform/linux/testing/mock_epoxy.h"
++
++constexpr size_t kWidth = 100;
++constexpr size_t kHeight = 200;
++
++// gdk_display_get_default() is mocked to return a Wayland display, so the
++// display manager is used to get the X11 display the tests run on.
++static GdkDisplay* get_display() {
++  return gdk_display_manager_get_default_display(gdk_display_manager_get());
++}
++
++class FlX11PixmapFrameTest : public flutter::testing::LinuxTest {
++ protected:
++  void SetUp() override {
++    // The pixmaps are created on the X server the tests run on, which needs a
++    // visual with an alpha channel to draw them.
++    if (gdk_screen_get_rgba_visual(
++            gdk_display_get_default_screen(get_display())) == nullptr) {
++      GTEST_SKIP() << "X server has no RGBA visual";
++    }
++
++    ON_CALL(epoxy, epoxy_has_gl_extension(::testing::StrEq("GL_OES_EGL_image")))
++        .WillByDefault(::testing::Return(true));
++
++    opengl_manager = fl_opengl_manager_new();
++    compositor = fl_compositor_opengl_new(opengl_manager);
++  }
++
++  void TearDown() override {
++    g_clear_object(&compositor);
++    g_clear_object(&opengl_manager);
++    LinuxTest::TearDown();
++  }
++
++  FlX11PixmapFrame* CreateFrame() {
++    return fl_x11_pixmap_frame_new(opengl_manager, get_display());
++  }
++
++  void Composite(FlX11PixmapFrame* frame, size_t width, size_t height) {
++    g_autoptr(FlFramebuffer) framebuffer =
++        fl_framebuffer_new(GL_RGBA, width, height, FALSE);
++    FlutterBackingStore backing_store = {
++        .type = kFlutterBackingStoreTypeOpenGL,
++        .open_gl = {
++            .type = kFlutterOpenGLTargetTypeFramebuffer,
++            .framebuffer = {.target = GL_RGBA8, .user_data = framebuffer}}};
++    FlutterLayer layer = {
++        .type = kFlutterLayerContentTypeBackingStore,
++        .backing_store = &backing_store,
++        .offset = {0, 0},
++        .size = {static_cast<double>(width), static_cast<double>(height)}};
++    const FlutterLayer* layers[1] = {&layer};
++    fl_x11_pixmap_frame_composite(frame, compositor, layers, 1);
++  }
++
++  ::testing::NiceMock<flutter::testing::MockEpoxy> epoxy;
++  FlOpenGLManager* opengl_manager = nullptr;
++  FlCompositorOpenGL* compositor = nullptr;
++};
++
++TEST_F(FlX11PixmapFrameTest, New) {
++  g_autoptr(FlX11PixmapFrame) frame = CreateFrame();
++  EXPECT_NE(frame, nullptr);
++}
++
++TEST_F(FlX11PixmapFrameTest, UnsupportedWithoutImagePixmap) {
++  EXPECT_CALL(epoxy,
++              epoxy_has_egl_extension(::testing::_,
++                                      ::testing::StrEq("EGL_KHR_image_pixmap")))
++      .WillRepeatedly(::testing::Return(false));
++
++  g_autoptr(FlX11PixmapFrame) frame = CreateFrame();
++  EXPECT_EQ(frame, nullptr);
++}
++
++// Some drivers can share pixmaps with OpenGL but not render into them.
++TEST_F(FlX11PixmapFrameTest, UnsupportedIfPixmapNotRenderable) {
++  EXPECT_CALL(epoxy, glCheckFramebufferStatus)
++      .WillRepeatedly(::testing::Return(GL_FRAMEBUFFER_UNSUPPORTED));
++
++  g_autoptr(FlX11PixmapFrame) frame = CreateFrame();
++  EXPECT_EQ(frame, nullptr);
++}
++
++TEST_F(FlX11PixmapFrameTest, GetSizeInitiallyZero) {
++  g_autoptr(FlX11PixmapFrame) frame = CreateFrame();
++  ASSERT_NE(frame, nullptr);
++
++  size_t width = 123;
++  size_t height = 456;
++  fl_x11_pixmap_frame_get_size(frame, &width, &height);
++  EXPECT_EQ(width, 0u);
++  EXPECT_EQ(height, 0u);
++}
++
++// The frame is drawn into the pixmap upside down, as X11 stores the top row
++// first and OpenGL the bottom row.
++TEST_F(FlX11PixmapFrameTest, Composite) {
++  g_autoptr(FlX11PixmapFrame) frame = CreateFrame();
++  ASSERT_NE(frame, nullptr);
++
++  EXPECT_CALL(epoxy, glViewport).Times(::testing::AnyNumber());
++  EXPECT_CALL(epoxy, glViewport(0, 0, kWidth, kHeight));
++
++  Composite(frame, kWidth, kHeight);
++
++  size_t width = 0;
++  size_t height = 0;
++  fl_x11_pixmap_frame_get_size(frame, &width, &height);
++  EXPECT_EQ(width, kWidth);
++  EXPECT_EQ(height, kHeight);
++}
++
++// Frames are drawn into two pixmaps in turn, which are reused while the frame
++// size doesn't change.
++TEST_F(FlX11PixmapFrameTest, ReusesPixmaps) {
++  g_autoptr(FlX11PixmapFrame) frame = CreateFrame();
++  ASSERT_NE(frame, nullptr);
++
++  EXPECT_CALL(epoxy, eglCreateImageKHR).Times(2);
++
++  Composite(frame, kWidth, kHeight);
++  Composite(frame, kWidth, kHeight);
++  Composite(frame, kWidth, kHeight);
++}
++
++TEST_F(FlX11PixmapFrameTest, ResizeReplacesPixmap) {
++  g_autoptr(FlX11PixmapFrame) frame = CreateFrame();
++  ASSERT_NE(frame, nullptr);
++
++  Composite(frame, kWidth, kHeight);
++  Composite(frame, kWidth, kHeight);
++
++  EXPECT_CALL(epoxy, eglCreateImageKHR).Times(1);
++  Composite(frame, kWidth + 10, kHeight + 10);
++
++  size_t width = 0;
++  size_t height = 0;
++  fl_x11_pixmap_frame_get_size(frame, &width, &height);
++  EXPECT_EQ(width, kWidth + 10);
++  EXPECT_EQ(height, kHeight + 10);
++}
++
++TEST_F(FlX11PixmapFrameTest, ZeroSizeClearsFrame) {
++  g_autoptr(FlX11PixmapFrame) frame = CreateFrame();
++  ASSERT_NE(frame, nullptr);
++
++  Composite(frame, kWidth, kHeight);
++  Composite(frame, 0, 0);
++
++  size_t width = 123;
++  size_t height = 456;
++  fl_x11_pixmap_frame_get_size(frame, &width, &height);
++  EXPECT_EQ(width, 0u);
++  EXPECT_EQ(height, 0u);
++}
++
++TEST_F(FlX11PixmapFrameTest, DrawWithoutFrame) {
++  g_autoptr(FlX11PixmapFrame) frame = CreateFrame();
++  ASSERT_NE(frame, nullptr);
++
++  cairo_surface_t* surface =
++      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, kWidth, kHeight);
++  cairo_t* cr = cairo_create(surface);
++  EXPECT_FALSE(fl_x11_pixmap_frame_draw(frame, cr, 1));
++  cairo_destroy(cr);
++  cairo_surface_destroy(surface);
++}
++
++// The X server draws the pixmap, so the rendering has to have completed first.
++TEST_F(FlX11PixmapFrameTest, DrawWaitsForRendering) {
++  g_autoptr(FlX11PixmapFrame) frame = CreateFrame();
++  ASSERT_NE(frame, nullptr);
++
++  Composite(frame, kWidth, kHeight);
++
++  EXPECT_CALL(epoxy, eglClientWaitSyncKHR).Times(1);
++
++  cairo_surface_t* surface =
++      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, kWidth, kHeight);
++  cairo_t* cr = cairo_create(surface);
++  EXPECT_TRUE(fl_x11_pixmap_frame_draw(frame, cr, 1));
++  EXPECT_TRUE(fl_x11_pixmap_frame_draw(frame, cr, 1));
++  cairo_destroy(cr);
++  cairo_surface_destroy(surface);
++}
+diff --git a/engine/src/flutter/shell/platform/linux/testing/mock_epoxy.cc b/engine/src/flutter/shell/platform/linux/testing/mock_epoxy.cc
+index 6e1a03bbee4..5acac8c9a91 100644
+--- a/engine/src/flutter/shell/platform/linux/testing/mock_epoxy.cc
++++ b/engine/src/flutter/shell/platform/linux/testing/mock_epoxy.cc
+@@ -53,6 +53,10 @@ typedef struct {
+   int dummy;
+ } MockSync;
+ 
++typedef struct {
++  int dummy;
++} MockImage;
++
+ static MockEpoxy* mock = nullptr;
+ static bool display_initialized = false;
+ static MockDisplay mock_display;
+@@ -60,6 +64,7 @@ static MockConfig mock_config;
+ static MockContext mock_context;
+ static MockSurface mock_surface;
+ static MockSync mock_sync;
++static MockImage mock_image;
+ 
+ static EGLint mock_error = EGL_SUCCESS;
+ 
+@@ -74,6 +79,11 @@ MockEpoxy::MockEpoxy() {
+   ON_CALL(*this, eglClientWaitSyncKHR)
+       .WillByDefault(::testing::Return(EGL_CONDITION_SATISFIED_KHR));
+   ON_CALL(*this, eglWaitSyncKHR).WillByDefault(::testing::Return(EGL_TRUE));
++  ON_CALL(*this, eglCreateImageKHR)
++      .WillByDefault(::testing::Return(&mock_image));
++  ON_CALL(*this, eglDestroyImageKHR).WillByDefault(::testing::Return(EGL_TRUE));
++  ON_CALL(*this, glCheckFramebufferStatus)
++      .WillByDefault(::testing::Return(GL_FRAMEBUFFER_COMPLETE));
+ }
+ 
+ MockEpoxy::~MockEpoxy() {
+@@ -464,6 +474,18 @@ EGLint _eglWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags) {
+   return mock->eglWaitSyncKHR(dpy, sync, flags);
+ }
+ 
++EGLImageKHR _eglCreateImageKHR(EGLDisplay dpy,
++                               EGLContext ctx,
++                               EGLenum target,
++                               EGLClientBuffer buffer,
++                               const EGLint* attrib_list) {
++  return mock->eglCreateImageKHR(dpy, ctx, target, buffer, attrib_list);
++}
++
++EGLBoolean _eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image) {
++  return mock->eglDestroyImageKHR(dpy, image);
++}
++
+ static GLuint bound_texture_2d;
+ 
+ static std::map<GLenum, GLuint> framebuffer_renderbuffers;
+@@ -545,6 +567,12 @@ void _glDeleteTextures(GLsizei n, const GLuint* textures) {
+   }
+ }
+ 
++static GLenum _glCheckFramebufferStatus(GLenum target) {
++  return mock->glCheckFramebufferStatus(target);
++}
++
++static void _glEGLImageTargetTexture2DOES(GLenum target, GLeglImageOES image) {}
++
+ void _glFinish() {
+   if (mock) {
+     mock->glFinish();
+@@ -862,9 +890,17 @@ EGLint (*epoxy_eglClientWaitSyncKHR)(EGLDisplay dpy,
+                                      EGLint flags,
+                                      EGLTimeKHR timeout);
+ EGLint (*epoxy_eglWaitSyncKHR)(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags);
++EGLImageKHR (*epoxy_eglCreateImageKHR)(EGLDisplay dpy,
++                                       EGLContext ctx,
++                                       EGLenum target,
++                                       EGLClientBuffer buffer,
++                                       const EGLint* attrib_list);
++EGLBoolean (*epoxy_eglDestroyImageKHR)(EGLDisplay dpy, EGLImageKHR image);
+ 
+ void (*epoxy_glAttachShader)(GLuint program, GLuint shader);
+ void (*epoxy_glBindFramebuffer)(GLenum target, GLuint framebuffer);
++GLenum (*epoxy_glCheckFramebufferStatus)(GLenum target);
++void (*epoxy_glEGLImageTargetTexture2DOES)(GLenum target, GLeglImageOES image);
+ void (*epoxy_glBindRenderbuffer)(GLenum target, GLuint renderbuffer);
+ void (*epoxy_glBindTexture)(GLenum target, GLuint texture);
+ void (*epoxy_glBlitFramebuffer)(GLint srcX0,
+@@ -971,9 +1007,13 @@ static void library_init() {
+   epoxy_eglDestroySyncKHR = _eglDestroySyncKHR;
+   epoxy_eglClientWaitSyncKHR = _eglClientWaitSyncKHR;
+   epoxy_eglWaitSyncKHR = _eglWaitSyncKHR;
++  epoxy_eglCreateImageKHR = _eglCreateImageKHR;
++  epoxy_eglDestroyImageKHR = _eglDestroyImageKHR;
+ 
+   epoxy_glAttachShader = _glAttachShader;
+   epoxy_glBindFramebuffer = _glBindFramebuffer;
++  epoxy_glCheckFramebufferStatus = _glCheckFramebufferStatus;
++  epoxy_glEGLImageTargetTexture2DOES = _glEGLImageTargetTexture2DOES;
+   epoxy_glBindRenderbuffer = _glBindRenderbuffer;
+   epoxy_glBindTexture = _glBindTexture;
+   epoxy_glBlitFramebuffer = _glBlitFramebuffer;
+diff --git a/engine/src/flutter/shell/platform/linux/testing/mock_epoxy.h b/engine/src/flutter/shell/platform/linux/testing/mock_epoxy.h
+index 3f7f016c85b..707dd40abe6 100644
+--- a/engine/src/flutter/shell/platform/linux/testing/mock_epoxy.h
++++ b/engine/src/flutter/shell/platform/linux/testing/mock_epoxy.h
+@@ -35,6 +35,17 @@ class MockEpoxy {
+   MOCK_METHOD(EGLint,
+               eglWaitSyncKHR,
+               (EGLDisplay dpy, EGLSyncKHR sync, EGLint flags));
++  MOCK_METHOD(EGLImageKHR,
++              eglCreateImageKHR,
++              (EGLDisplay dpy,
++               EGLContext ctx,
++               EGLenum target,
++               EGLClientBuffer buffer,
++               const EGLint* attrib_list));
++  MOCK_METHOD(EGLBoolean,
++              eglDestroyImageKHR,
++              (EGLDisplay dpy, EGLImageKHR image));
++  MOCK_METHOD(GLenum, glCheckFramebufferStatus, (GLenum target));
+   MOCK_METHOD(void, glClear, (GLbitfield mask));
+   MOCK_METHOD(void, glClearColor, (GLfloat r, GLfloat g, GLfloat b, GLfloat a));
+   MOCK_METHOD(void,

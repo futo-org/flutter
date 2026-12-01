@@ -1,0 +1,35 @@
+#cloud-config
+write_files:
+  - path: /opt/start-runner.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      export RUNNER_ALLOW_RUNASROOT=1
+      # cloud-init runs this without HOME, and build tools disagree on the fallback (/ or /root).
+      export HOME=/root
+      mkdir -p /actions-runner && cd /actions-runner
+      curl -fsSL --retry 5 --retry-all-errors -o runner.tar.gz \
+        "https://github.com/actions/runner/releases/download/v__RUNNER_VERSION__/actions-runner-linux-x64-__RUNNER_VERSION__.tar.gz"
+      tar xzf runner.tar.gz && rm -f runner.tar.gz
+      if command -v dnf > /dev/null; then
+        dnf -y install podman awscli
+      else
+        # Ubuntu's background updates would hold the apt lock while the job installs packages.
+        systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service || true
+        while pgrep -x 'apt|apt-get|dpkg|unattended-upgr' > /dev/null; do sleep 2; done
+        apt-get update
+        apt-get install -y git unzip zip xz-utils jq
+        # Jobs run as root, so tarballs they unpack (the Flutter SDK) keep the archive's owner and git refuses them as dubious.
+        git config --system --add safe.directory '*'
+        ./bin/installdependencies.sh
+      fi
+      ./config.sh \
+        --url "https://github.com/__REPO__" \
+        --token "__REG_TOKEN__" \
+        --name "__NAME__" \
+        --labels "__NAME__,hetzner" \
+        --no-default-labels --disableupdate --unattended --replace --ephemeral
+      ./run.sh
+runcmd:
+  - /opt/start-runner.sh

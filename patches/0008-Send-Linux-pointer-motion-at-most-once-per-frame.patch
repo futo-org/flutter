@@ -1,0 +1,395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dec05eba <dec05eba@protonmail.com>
+Date: Mon, 30 Nov 2026 23:26:16 +0100
+Subject: [PATCH] Send Linux pointer motion at most once per frame
+
+Mice can report a thousand or more positions a second, and each one was
+sent to the engine, costing Flutter a hit test. Motion that comes within
+a frame of the last one sent is now held back and only the latest is
+sent. Other pointer and scroll events send held back motion first so they
+stay in order.
+---
+ .../flutter/shell/platform/linux/fl_engine.cc |   6 +
+ .../shell/platform/linux/fl_engine_private.h  |  12 ++
+ .../platform/linux/fl_pointer_manager.cc      |  78 +++++++++++-
+ .../shell/platform/linux/fl_pointer_manager.h |  10 ++
+ .../platform/linux/fl_pointer_manager_test.cc | 120 ++++++++++++++++--
+ .../flutter/shell/platform/linux/fl_view.cc   |   1 +
+ 6 files changed, 215 insertions(+), 12 deletions(-)
+
+diff --git a/engine/src/flutter/shell/platform/linux/fl_engine.cc b/engine/src/flutter/shell/platform/linux/fl_engine.cc
+index 9df0888bf14..2242b462ecf 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_engine.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_engine.cc
+@@ -1016,6 +1016,12 @@ void fl_engine_notify_vblank(FlEngine* self,
+   }
+ }
+ 
++gint64 fl_engine_get_frame_interval(FlEngine* self) {
++  g_return_val_if_fail(FL_IS_ENGINE(self), 0);
++
++  return self->vsync != nullptr ? fl_vsync_get_frame_interval(self->vsync) : 0;
++}
++
+ void fl_engine_set_implicit_view(FlEngine* self, FlRenderable* renderable) {
+   set_renderable(self, flutter::kFlutterImplicitViewId, renderable);
+ }
+diff --git a/engine/src/flutter/shell/platform/linux/fl_engine_private.h b/engine/src/flutter/shell/platform/linux/fl_engine_private.h
+index 658c56fecbc..ad6d2741d02 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_engine_private.h
++++ b/engine/src/flutter/shell/platform/linux/fl_engine_private.h
+@@ -151,6 +151,18 @@ void fl_engine_notify_vblank(FlEngine* engine,
+                              gint64 time_ns,
+                              gint64 frame_interval_ns);
+ 
++/**
++ * fl_engine_get_frame_interval:
++ * @engine: an #FlEngine.
++ *
++ * Gets the time between frames, which is the refresh interval of the monitor
++ * the engine renders to.
++ *
++ * Returns: the time between frames in nanoseconds, or zero if the engine is not
++ * running.
++ */
++gint64 fl_engine_get_frame_interval(FlEngine* engine);
++
+ /**
+  * fl_engine_set_implicit_view:
+  * @engine: an #FlEngine.
+diff --git a/engine/src/flutter/shell/platform/linux/fl_pointer_manager.cc b/engine/src/flutter/shell/platform/linux/fl_pointer_manager.cc
+index b9bb0b85a9f..346fc6aae35 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_pointer_manager.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_pointer_manager.cc
+@@ -7,6 +7,14 @@
+ #include "flutter/shell/platform/linux/fl_engine_private.h"
+ 
+ static constexpr int kMicrosecondsPerMillisecond = 1000;
++static constexpr int kNanosecondsPerMicrosecond = 1000;
++
++typedef struct {
++  guint timeout_id;
++  gint64 last_send_time_us;
++  gboolean pending;
++  guint pending_event_time;
++} MotionThrottle;
+ 
+ struct _FlPointerManager {
+   GObject parent_instance;
+@@ -34,6 +42,8 @@ struct _FlPointerManager {
+   gdouble last_y;
+   gdouble last_rotation;
+   gdouble last_pressure;
++
++  MotionThrottle motion;
+ };
+ 
+ G_DEFINE_TYPE(FlPointerManager, fl_pointer_manager, G_TYPE_OBJECT);
+@@ -142,9 +152,34 @@ static void ensure_pointer_added(FlPointerManager* self,
+       y, device_kind, 0, 0, self->button_state, rotation, pressure);
+ }
+ 
++static void send_motion(FlPointerManager* self, guint event_time) {
++  self->motion.last_send_time_us = g_get_monotonic_time();
++
++  g_autoptr(FlEngine) engine = FL_ENGINE(g_weak_ref_get(&self->engine));
++  if (engine == nullptr) {
++    return;
++  }
++
++  fl_engine_send_mouse_pointer_event(
++      engine, self->view_id, self->button_state != 0 ? kMove : kHover,
++      event_time * kMicrosecondsPerMillisecond, self->last_x, self->last_y,
++      self->last_device_kind, 0, 0, self->button_state, self->last_rotation,
++      self->last_pressure);
++}
++
++static gboolean motion_timeout_cb(gpointer user_data) {
++  FlPointerManager* self = FL_POINTER_MANAGER(user_data);
++
++  self->motion.timeout_id = 0;
++  fl_pointer_manager_flush_motion(self);
++
++  return G_SOURCE_REMOVE;
++}
++
+ static void fl_pointer_manager_dispose(GObject* object) {
+   FlPointerManager* self = FL_POINTER_MANAGER(object);
+ 
++  g_clear_handle_id(&self->motion.timeout_id, g_source_remove);
+   g_weak_ref_clear(&self->engine);
+ 
+   G_OBJECT_CLASS(fl_pointer_manager_parent_class)->dispose(object);
+@@ -185,6 +220,7 @@ gboolean fl_pointer_manager_handle_button_press(
+     return FALSE;
+   }
+ 
++  fl_pointer_manager_flush_motion(self);
+   ensure_pointer_added(self, event_time, device_kind, x, y, rotation, pressure);
+ 
+   // GDK never sends two presses of the same button without a release in
+@@ -229,6 +265,7 @@ gboolean fl_pointer_manager_handle_button_release(
+     return FALSE;
+   }
+ 
++  fl_pointer_manager_flush_motion(self);
+   record_pointer_state(self, device_kind, x, y, rotation, pressure);
+ 
+   // Drop the event if Flutter already thinks the button is up.
+@@ -269,14 +306,42 @@ gboolean fl_pointer_manager_handle_motion(FlPointerManager* self,
+ 
+   ensure_pointer_added(self, event_time, device_kind, x, y, rotation, pressure);
+ 
+-  fl_engine_send_mouse_pointer_event(
+-      engine, self->view_id, self->button_state != 0 ? kMove : kHover,
+-      event_time * kMicrosecondsPerMillisecond, x, y, device_kind, 0, 0,
+-      self->button_state, rotation, pressure);
++  // Mice can report a thousand or more positions a second, far more than can be
++  // shown, and each one costs Flutter a hit test. Positions that come within a
++  // frame of the last one sent are held back and only the latest is sent.
++  if (self->motion.timeout_id == 0) {
++    gint64 interval_us =
++        fl_engine_get_frame_interval(engine) / kNanosecondsPerMicrosecond;
++    gint64 next_send_time_us = self->motion.last_send_time_us + interval_us;
++    gint64 now_us = g_get_monotonic_time();
++    if (now_us >= next_send_time_us) {
++      send_motion(self, event_time);
++      return TRUE;
++    }
++
++    self->motion.timeout_id = g_timeout_add(
++        (next_send_time_us - now_us + kMicrosecondsPerMillisecond - 1) /
++            kMicrosecondsPerMillisecond,
++        motion_timeout_cb, self);
++  }
++  self->motion.pending = TRUE;
++  self->motion.pending_event_time = event_time;
+ 
+   return TRUE;
+ }
+ 
++void fl_pointer_manager_flush_motion(FlPointerManager* self) {
++  g_return_if_fail(FL_IS_POINTER_MANAGER(self));
++
++  g_clear_handle_id(&self->motion.timeout_id, g_source_remove);
++  if (!self->motion.pending) {
++    return;
++  }
++  self->motion.pending = FALSE;
++
++  send_motion(self, self->motion.pending_event_time);
++}
++
+ gboolean fl_pointer_manager_handle_enter(FlPointerManager* self,
+                                          guint event_time,
+                                          FlutterPointerDeviceKind device_kind,
+@@ -292,6 +357,7 @@ gboolean fl_pointer_manager_handle_enter(FlPointerManager* self,
+     return FALSE;
+   }
+ 
++  fl_pointer_manager_flush_motion(self);
+   ensure_pointer_added(self, event_time, device_kind, x, y, rotation, pressure);
+ 
+   // The window system takes the pointer for interactive moves and resizes, and
+@@ -318,6 +384,8 @@ gboolean fl_pointer_manager_handle_leave(FlPointerManager* self,
+     return FALSE;
+   }
+ 
++  fl_pointer_manager_flush_motion(self);
++
+   if (!self->pointer_inside) {
+     return TRUE;
+   }
+@@ -346,6 +414,8 @@ gboolean fl_pointer_manager_cancel_input(FlPointerManager* self,
+                                          guint event_time) {
+   g_return_val_if_fail(FL_IS_POINTER_MANAGER(self), FALSE);
+ 
++  fl_pointer_manager_flush_motion(self);
++
+   // Nothing to do if no buttons are pressed.
+   if (self->button_state == 0) {
+     return FALSE;
+diff --git a/engine/src/flutter/shell/platform/linux/fl_pointer_manager.h b/engine/src/flutter/shell/platform/linux/fl_pointer_manager.h
+index 3a910c6a45e..03540fdbbf6 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_pointer_manager.h
++++ b/engine/src/flutter/shell/platform/linux/fl_pointer_manager.h
+@@ -94,6 +94,16 @@ gboolean fl_pointer_manager_handle_motion(FlPointerManager* manager,
+                                           gdouble rotation,
+                                           gdouble pressure);
+ 
++/**
++ * fl_pointer_manager_flush_motion:
++ * @manager: an #FlPointerManager.
++ *
++ * Motion events are sent at most once per frame, with the latest position. This
++ * sends a motion event that is waiting for the next frame now, so it comes
++ * before an event sent outside of the #FlPointerManager, e.g. a scroll event.
++ */
++void fl_pointer_manager_flush_motion(FlPointerManager* manager);
++
+ /**
+  * fl_pointer_manager_handle_enter:
+  * @manager: an #FlPointerManager.
+diff --git a/engine/src/flutter/shell/platform/linux/fl_pointer_manager_test.cc b/engine/src/flutter/shell/platform/linux/fl_pointer_manager_test.cc
+index 2c9bd0f5452..37d9acdd691 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_pointer_manager_test.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_pointer_manager_test.cc
+@@ -957,27 +957,130 @@ TEST_F(FlPointerManagerTest, Motion) {
+   fl_pointer_manager_handle_motion(
+       manager, 1236, kFlutterPointerDeviceKindMouse, 5.0, 6.0, 0, 0);
+ 
+-  EXPECT_EQ(pointer_events.size(), 4u);
++  // The motions after the first come within a frame of it, so are held back.
++  EXPECT_EQ(pointer_events.size(), 2u);
++  fl_pointer_manager_flush_motion(manager);
++  EXPECT_EQ(pointer_events.size(), 3u);
+ 
+   // Ignore first synthetic enter event
++  EXPECT_EQ(pointer_events[1].phase, kHover);
+   EXPECT_EQ(pointer_events[1].timestamp, 1234000u);
+   EXPECT_EQ(pointer_events[1].x, 1.0);
+   EXPECT_EQ(pointer_events[1].y, 2.0);
+   EXPECT_EQ(pointer_events[1].device_kind, kFlutterPointerDeviceKindMouse);
+   EXPECT_EQ(pointer_events[1].buttons, 0);
+   EXPECT_EQ(pointer_events[1].view_id, 42);
+-  EXPECT_EQ(pointer_events[2].timestamp, 1235000u);
+-  EXPECT_EQ(pointer_events[2].x, 3.0);
+-  EXPECT_EQ(pointer_events[2].y, 4.0);
++  EXPECT_EQ(pointer_events[2].phase, kHover);
++  EXPECT_EQ(pointer_events[2].timestamp, 1236000u);
++  EXPECT_EQ(pointer_events[2].x, 5.0);
++  EXPECT_EQ(pointer_events[2].y, 6.0);
+   EXPECT_EQ(pointer_events[2].device_kind, kFlutterPointerDeviceKindMouse);
+   EXPECT_EQ(pointer_events[2].buttons, 0);
+   EXPECT_EQ(pointer_events[2].view_id, 42);
+-  EXPECT_EQ(pointer_events[3].timestamp, 1236000u);
++}
++
++// A motion that is held back is sent once a frame has passed.
++TEST_F(FlPointerManagerTest, HeldBackMotionSentAfterFrame) {
++  StartEngine();
++
++  std::vector<FlutterPointerEvent> pointer_events;
++  fl_engine_get_embedder_api(engine)->SendPointerEvent = MOCK_ENGINE_PROC(
++      SendPointerEvent,
++      ([&pointer_events](auto engine, const FlutterPointerEvent* events,
++                         size_t events_count) {
++        for (size_t i = 0; i < events_count; i++) {
++          pointer_events.push_back(events[i]);
++        }
++
++        return kSuccess;
++      }));
++
++  g_autoptr(FlPointerManager) manager = fl_pointer_manager_new(42, engine);
++  fl_pointer_manager_handle_motion(
++      manager, 1234, kFlutterPointerDeviceKindMouse, 1.0, 2.0, 0, 0);
++  fl_pointer_manager_handle_motion(
++      manager, 1235, kFlutterPointerDeviceKindMouse, 3.0, 4.0, 0, 0);
++  EXPECT_EQ(pointer_events.size(), 2u);
++
++  gint64 end_time = g_get_monotonic_time() + G_USEC_PER_SEC;
++  while (pointer_events.size() < 3 && g_get_monotonic_time() < end_time) {
++    if (!g_main_context_iteration(nullptr, FALSE)) {
++      g_usleep(1000);
++    }
++  }
++
++  ASSERT_EQ(pointer_events.size(), 3u);
++  EXPECT_EQ(pointer_events[2].timestamp, 1235000u);
++  EXPECT_EQ(pointer_events[2].x, 3.0);
++  EXPECT_EQ(pointer_events[2].y, 4.0);
++}
++
++// A held back motion is sent before other events, so they stay in order.
++TEST_F(FlPointerManagerTest, HeldBackMotionSentBeforeButton) {
++  StartEngine();
++
++  std::vector<FlutterPointerEvent> pointer_events;
++  fl_engine_get_embedder_api(engine)->SendPointerEvent = MOCK_ENGINE_PROC(
++      SendPointerEvent,
++      ([&pointer_events](auto engine, const FlutterPointerEvent* events,
++                         size_t events_count) {
++        for (size_t i = 0; i < events_count; i++) {
++          pointer_events.push_back(events[i]);
++        }
++
++        return kSuccess;
++      }));
++
++  g_autoptr(FlPointerManager) manager = fl_pointer_manager_new(42, engine);
++  fl_pointer_manager_handle_motion(
++      manager, 1234, kFlutterPointerDeviceKindMouse, 1.0, 2.0, 0, 0);
++  fl_pointer_manager_handle_motion(
++      manager, 1235, kFlutterPointerDeviceKindMouse, 3.0, 4.0, 0, 0);
++  fl_pointer_manager_handle_button_press(manager, 1236,
++                                         kFlutterPointerDeviceKindMouse, 5.0,
++                                         6.0, GDK_BUTTON_PRIMARY, 0, 0);
++
++  ASSERT_EQ(pointer_events.size(), 4u);
++  EXPECT_EQ(pointer_events[2].phase, kHover);
++  EXPECT_EQ(pointer_events[2].x, 3.0);
++  EXPECT_EQ(pointer_events[2].y, 4.0);
++  EXPECT_EQ(pointer_events[3].phase, kDown);
+   EXPECT_EQ(pointer_events[3].x, 5.0);
+   EXPECT_EQ(pointer_events[3].y, 6.0);
+-  EXPECT_EQ(pointer_events[3].device_kind, kFlutterPointerDeviceKindMouse);
+-  EXPECT_EQ(pointer_events[3].buttons, 0);
+-  EXPECT_EQ(pointer_events[3].view_id, 42);
++
++  // The press flushed the motion, so there is nothing left to send.
++  fl_pointer_manager_flush_motion(manager);
++  EXPECT_EQ(pointer_events.size(), 4u);
++}
++
++TEST_F(FlPointerManagerTest, HeldBackMotionSentBeforeLeave) {
++  StartEngine();
++
++  std::vector<FlutterPointerEvent> pointer_events;
++  fl_engine_get_embedder_api(engine)->SendPointerEvent = MOCK_ENGINE_PROC(
++      SendPointerEvent,
++      ([&pointer_events](auto engine, const FlutterPointerEvent* events,
++                         size_t events_count) {
++        for (size_t i = 0; i < events_count; i++) {
++          pointer_events.push_back(events[i]);
++        }
++
++        return kSuccess;
++      }));
++
++  g_autoptr(FlPointerManager) manager = fl_pointer_manager_new(42, engine);
++  fl_pointer_manager_handle_motion(
++      manager, 1234, kFlutterPointerDeviceKindMouse, 1.0, 2.0, 0, 0);
++  fl_pointer_manager_handle_motion(
++      manager, 1235, kFlutterPointerDeviceKindMouse, 3.0, 4.0, 0, 0);
++  fl_pointer_manager_handle_leave(manager, 1236, kFlutterPointerDeviceKindMouse,
++                                  5.0, 6.0, 0, 0);
++
++  ASSERT_EQ(pointer_events.size(), 4u);
++  EXPECT_EQ(pointer_events[2].phase, kHover);
++  EXPECT_EQ(pointer_events[2].x, 3.0);
++  EXPECT_EQ(pointer_events[3].phase, kRemove);
++  EXPECT_EQ(pointer_events[3].x, 5.0);
+ }
+ 
+ TEST_F(FlPointerManagerTest, Drag) {
+@@ -1008,6 +1111,7 @@ TEST_F(FlPointerManagerTest, Drag) {
+                                            8.0, GDK_BUTTON_PRIMARY, 0, 0);
+   fl_pointer_manager_handle_motion(
+       manager, 1238, kFlutterPointerDeviceKindMouse, 9.0, 10.0, 0, 0);
++  fl_pointer_manager_flush_motion(manager);
+ 
+   EXPECT_EQ(pointer_events.size(), 6u);
+ 
+diff --git a/engine/src/flutter/shell/platform/linux/fl_view.cc b/engine/src/flutter/shell/platform/linux/fl_view.cc
+index 1bf873cf47e..c247299fd92 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_view.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_view.cc
+@@ -416,6 +416,7 @@ static gboolean scroll_event_cb(FlView* self, GdkEventScroll* event) {
+   // TODO(robert-ancell): Update to use GtkEventControllerScroll when we can
+   // depend on GTK 3.24.
+ 
++  fl_pointer_manager_flush_motion(self->pointer_manager);
+   fl_scrolling_manager_handle_scroll_event(
+       self->scrolling_manager, event,
+       gtk_widget_get_scale_factor(GTK_WIDGET(self)));

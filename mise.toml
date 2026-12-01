@@ -1,0 +1,124 @@
+[env]
+DEPOT_TOOLS = "{{env.HOME}}/.cache/depot_tools"
+_.path = ["{{env.HOME}}/.cache/depot_tools", "{{config_root}}/source/engine/src/flutter/bin"]
+
+[tasks."patches:apply"]
+description = "Apply the patches as commits on a detached HEAD in source, pinning source to the Flutter version checked out in it"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ -n "$(git -C source status --porcelain --untracked-files=no)" ]; then
+  echo "source has uncommitted changes" >&2
+  exit 1
+fi
+
+if [ "$(git -C source rev-parse HEAD)" != "$(git rev-parse :source)" ]; then
+  if ! tag="$(git -C source describe --tags --exact-match HEAD 2> /dev/null)"; then
+    echo "source isn't at a Flutter version, the patches may already be applied." >&2
+    echo "Export any changes with patches:export, then check out a Flutter version in source." >&2
+    exit 1
+  fi
+  git add source
+  echo "Pinned source to Flutter $tag"
+fi
+
+git -C source checkout -q --detach
+git -C source am -q --3way "$PWD"/patches/*.patch
+'''
+
+[tasks."patches:export"]
+description = "Replace the patches with the commits in source on top of the Flutter commit it's pinned to"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+base="$(git rev-parse :source)"
+if [ -n "$(git -C source status --porcelain --untracked-files=no)" ]; then
+  echo "source has uncommitted changes, commit them first" >&2
+  exit 1
+fi
+if ! git -C source merge-base --is-ancestor "$base" HEAD; then
+  echo "source isn't based on the Flutter commit it's pinned to" >&2
+  exit 1
+fi
+if [ "$(git -C source rev-parse HEAD)" = "$base" ]; then
+  echo "source has no commits on top of the Flutter commit it's pinned to, apply the patches first" >&2
+  exit 1
+fi
+
+rm -f patches/*.patch
+git -C source format-patch -q --zero-commit --no-signature -N -o "$PWD/patches" "$base..HEAD"
+'''
+
+[tasks."engine:sync"]
+description = "Install depot_tools if missing and sync engine dependencies with gclient"
+dir = "{{config_root}}/source"
+run = '''
+#!/usr/bin/env bash
+set -e
+
+if [ ! -d "$DEPOT_TOOLS" ]; then
+  git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT_TOOLS"
+fi
+
+if [ ! -f .gclient ]; then
+  cp engine/scripts/standard.gclient .gclient
+fi
+
+gclient sync -D
+'''
+
+[tasks."engine:build"]
+description = "Build the host engine with the given config and link its sky_engine package into the tool cache"
+hide = true
+dir = "{{config_root}}/source"
+usage = 'arg "<config>"'
+run = '''
+#!/usr/bin/env bash
+set -e
+
+et build -c "$usage_config"
+
+mkdir -p bin/cache/pkg
+rm -rf bin/cache/pkg/sky_engine
+ln -s "$PWD/engine/src/out/$usage_config/gen/dart-pkg/sky_engine" bin/cache/pkg/sky_engine
+'''
+
+[tasks."engine:build:debug"]
+description = "Build the host engine in debug mode"
+run = [{ task = "engine:build host_debug" }]
+
+[tasks."engine:build:release"]
+description = "Build the host engine in release mode"
+run = [{ task = "engine:build host_release" }]
+
+[tasks."release:engine"]
+description = "Build the release mode GTK and embedder engines published in releases"
+dir = "{{config_root}}/source"
+usage = 'arg "<arch>" help="x64 or arm64"'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "$usage_arch" in
+  x64) target_dir=ci/host_release_desktop; cpu_args=() ;;
+  arm64) target_dir=ci/linux_release_arm64_desktop; cpu_args=(--target-os=linux --linux-cpu=arm64) ;;
+  *) echo "Unknown architecture $usage_arch, expected x64 or arm64" >&2; exit 1 ;;
+esac
+
+# The arguments of the ci/builders/linux*_host_desktop_engine.json builders,
+# without remote build execution. et can't build these, as gn warns about an
+# unused argument when targeting arm64 and et fails to parse its output.
+engine/src/flutter/tools/gn --target-dir "$target_dir" --runtime-mode release --enable-fontconfig \
+  --prebuilt-dart-sdk --no-lto --no-rbe "${cpu_args[@]}"
+third_party/ninja/ninja -C "engine/src/out/$target_dir" \
+  flutter/shell/platform/linux:flutter_gtk flutter/build/archives:embedder
+
+archives="engine/src/out/$target_dir/zip_archives"
+mkdir -p engine/src/out/release_artifacts
+cp "$archives/linux-$usage_arch-release/linux-$usage_arch-flutter-gtk.zip" \
+  "engine/src/out/release_artifacts/flutter-linux-$usage_arch-release-gtk.zip"
+cp "$archives/linux-$usage_arch/linux-$usage_arch-embedder.zip" \
+  "engine/src/out/release_artifacts/flutter-linux-$usage_arch-release-embedder.zip"
+'''

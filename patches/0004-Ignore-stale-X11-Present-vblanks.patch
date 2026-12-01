@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dec05eba <dec05eba@protonmail.com>
+Date: Mon, 30 Nov 2026 22:30:37 +0100
+Subject: [PATCH] Ignore stale X11 Present vblanks
+
+XWayland answers vblank requests straight away with the last vblank for
+windows that aren't being presented to, so frames were started back to
+back without any throttling. Vblanks reported as happening before they
+were requested are now ignored and the frame is started on the timer.
+---
+ .../shell/platform/linux/fl_x11_vsync.cc      | 22 ++++++++++++++++---
+ .../shell/platform/linux/fl_x11_vsync_test.cc |  8 +++++++
+ 2 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/engine/src/flutter/shell/platform/linux/fl_x11_vsync.cc b/engine/src/flutter/shell/platform/linux/fl_x11_vsync.cc
+index 3d47d00a011..452589eda11 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_x11_vsync.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_x11_vsync.cc
+@@ -28,6 +28,7 @@ typedef struct {
+ 
+   uint32_t serial;
+   unsigned int request_sequence;
++  gint64 request_time_ns;
+   uint32_t last_serial;
+ 
+   uint64_t last_ust;
+@@ -70,9 +71,8 @@ static gint64 get_vblank_timeout_ns(FlX11Vsync* self) {
+   return kVblankTimeoutFrames * fl_vsync_get_frame_interval(FL_VSYNC(self));
+ }
+ 
+-static void fall_back_to_timer(FlX11Vsync* self) {
++static void complete_pending_on_timer(FlX11Vsync* self) {
+   g_mutex_lock(&self->shared.mutex);
+-  self->shared.use_present = FALSE;
+   intptr_t baton = take_baton(&self->shared);
+   g_mutex_unlock(&self->shared.mutex);
+ 
+@@ -81,6 +81,14 @@ static void fall_back_to_timer(FlX11Vsync* self) {
+   }
+ }
+ 
++static void fall_back_to_timer(FlX11Vsync* self) {
++  g_mutex_lock(&self->shared.mutex);
++  self->shared.use_present = FALSE;
++  g_mutex_unlock(&self->shared.mutex);
++
++  complete_pending_on_timer(self);
++}
++
+ static void wake(FlX11Vsync* self) {
+   if (self->wake_fd >= 0) {
+     eventfd_write(self->wake_fd, 1);
+@@ -112,6 +120,7 @@ static void request_vblank(PresentConnection* present) {
+     present->last_serial++;
+   }
+   present->serial = present->last_serial;
++  present->request_time_ns = get_time_ns();
+   present->request_sequence =
+       xcb_present_notify_msc(present->connection, present->window,
+                              present->serial, 0, 1, 0)
+@@ -136,6 +145,14 @@ static void handle_complete_notify(FlX11Vsync* self,
+     return;
+   }
+ 
++  // XWayland reports the last vblank again straight away for windows that
++  // aren't being presented to.
++  gint64 time_ns = event->ust * 1000;
++  if (time_ns < present->request_time_ns) {
++    complete_pending_on_timer(self);
++    return;
++  }
++
+   gint64 frame_interval_ns = 0;
+   if (present->last_msc != 0 && event->msc > present->last_msc) {
+     frame_interval_ns = (event->ust - present->last_ust) * 1000 /
+@@ -144,7 +161,6 @@ static void handle_complete_notify(FlX11Vsync* self,
+   present->last_ust = event->ust;
+   present->last_msc = event->msc;
+ 
+-  gint64 time_ns = event->ust * 1000;
+   fl_vsync_notify_vblank(FL_VSYNC(self), time_ns, frame_interval_ns);
+ 
+   g_mutex_lock(&self->shared.mutex);
+diff --git a/engine/src/flutter/shell/platform/linux/fl_x11_vsync_test.cc b/engine/src/flutter/shell/platform/linux/fl_x11_vsync_test.cc
+index b3ac10c1b80..9adca73a475 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_x11_vsync_test.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_x11_vsync_test.cc
+@@ -105,6 +105,14 @@ TEST_F(FlX11VsyncTest, FramesAdvance) {
+   ASSERT_TRUE(WaitForCompleted(1));
+   uint64_t first_start = last_start;
+ 
++  // The engine only waits for the next frame once the previous one has
++  // started.
++  gint64 delay_us =
++      static_cast<gint64>(first_start / 1000) - g_get_monotonic_time();
++  if (delay_us > 0) {
++    g_usleep(delay_us);
++  }
++
+   fl_vsync_wait(FL_VSYNC(vsync), 2);
+   ASSERT_TRUE(WaitForCompleted(2));
+   EXPECT_EQ(last_baton, 2);

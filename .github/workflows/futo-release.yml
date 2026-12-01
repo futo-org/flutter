@@ -1,0 +1,184 @@
+name: FUTO Release
+
+# Builds the Linux engine (GTK desktop and embedder) of the Flutter version in
+# source with the patches applied, in release mode for x64 and arm64, and
+# publishes it on a GitHub release. It is used with the upstream Flutter SDK of
+# the same version.
+#
+# Required secrets: FHS_HCLOUD_TOKEN, FHS_CI_APP_PRIVATE_KEY. Required variable:
+# FHS_CI_APP_ID. The FHS CI app needs administration write access to this
+# repository to register the engine build runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version, the Flutter version this is based on followed by -futo.N, e.g. 3.50.1-futo.1'
+        required: true
+        type: string
+      server-type:
+        description: 'Hetzner server type to build the engine on'
+        required: false
+        default: 'cpx52'
+        type: string
+
+concurrency:
+  group: futo-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check version
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check version
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-futo\.[0-9]+$ ]]; then
+            echo "::error::Release version $VERSION must be the Flutter version followed by -futo.N, e.g. 3.50.1-futo.1"
+            exit 1
+          fi
+          flutter_version="${VERSION%-futo.*}"
+          tag_commit="$(git ls-remote https://github.com/flutter/flutter.git "refs/tags/$flutter_version" | cut -f1)"
+          if [ "$tag_commit" != "$(git rev-parse HEAD:source)" ]; then
+            echo "::error::source isn't pinned to Flutter $flutter_version"
+            exit 1
+          fi
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::Release $VERSION already exists"
+            exit 1
+          fi
+
+  engine-runner:
+    name: Create engine build runner
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      label: ${{ steps.hetzner.outputs.label }}
+    steps:
+      - name: Generate App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.FHS_CI_APP_ID }}
+          private-key: ${{ secrets.FHS_CI_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-administration: write
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Create Hetzner runner
+        id: hetzner
+        uses: ./.github/actions/hetzner-runner
+        with:
+          mode: create
+          github-token: ${{ steps.app-token.outputs.token }}
+          hcloud-token: ${{ secrets.FHS_HCLOUD_TOKEN }}
+          server-type: ${{ inputs.server-type }}
+          image: ubuntu-24.04
+          name: flutter-engine-${{ github.run_id }}-${{ github.run_attempt }}
+          wait-minutes: '10'
+          quota-wait-minutes: '15'
+
+  engine:
+    name: Build engine
+    needs: engine-runner
+    runs-on: ${{ needs.engine-runner.outputs.label }}
+    timeout-minutes: 360
+    steps:
+      - name: Install build dependencies
+        # wayland-scanner generates the Wayland protocol code. The engine is
+        # built against its own sysroot, but finds libraries in it with the
+        # host's pkg-config.
+        run: |
+          apt-get update
+          apt-get install -y libwayland-bin pkg-config python3
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Set up mise
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+
+      - name: Apply patches
+        env:
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: mise run patches:apply
+
+      - name: Sync engine dependencies
+        run: mise run engine:sync
+
+      - name: Build x64 engine
+        run: mise run release:engine x64
+
+      - name: Build arm64 engine
+        run: mise run release:engine arm64
+
+      - name: Upload engine artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: engine
+          path: source/engine/src/out/release_artifacts/*.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  engine-runner-cleanup:
+    name: Delete engine build runner
+    needs: [engine-runner, engine]
+    if: ${{ always() && needs.engine-runner.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Delete Hetzner runner
+        uses: ./.github/actions/hetzner-runner
+        with:
+          mode: delete
+          hcloud-token: ${{ secrets.FHS_HCLOUD_TOKEN }}
+          name: flutter-engine-${{ github.run_id }}-${{ github.run_attempt }}
+
+  release:
+    name: Publish release
+    needs: engine
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download engine artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: engine
+          path: engine
+
+      - name: Create release
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$VERSION" engine/*.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$VERSION" \
+            --notes "Linux engine in release mode for Flutter ${VERSION%-futo.*}, built from $GITHUB_SHA."

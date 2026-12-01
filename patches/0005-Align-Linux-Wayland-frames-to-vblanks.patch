@@ -1,0 +1,1302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dec05eba <dec05eba@protonmail.com>
+Date: Mon, 30 Nov 2026 22:31:04 +0100
+Subject: [PATCH] Align Linux Wayland frames to vblanks
+
+The frame timer on Wayland ran at the monitor refresh rate but in no
+particular phase, so frames could finish right at the compositor's deadline
+and alternately make and miss a vblank. The subsurface now asks for the
+presentation time of the frames it commits with wp_presentation, and the
+timer is aligned to the vblanks they were shown on. The protocol code is
+generated with wayland-scanner at build time.
+---
+ .../src/flutter/shell/platform/linux/BUILD.gn |   2 +
+ .../flutter/shell/platform/linux/fl_engine.cc |  10 +
+ .../shell/platform/linux/fl_engine_private.h  |  14 +
+ .../shell/platform/linux/fl_subsurface.cc     |  96 +++++-
+ .../shell/platform/linux/fl_subsurface.h      |  18 ++
+ .../platform/linux/fl_subsurface_test.cc      | 122 ++++++++
+ .../linux/fl_view_renderer_subsurface.cc      |  10 +
+ .../platform/linux/fl_wayland_display.cc      |  34 +-
+ .../platform/linux/fl_wayland_display_test.cc |  62 ++++
+ .../platform/linux/testing/mock_wayland.cc    | 119 ++++++-
+ .../platform/linux/testing/mock_wayland.h     |  18 ++
+ .../platform/linux/wayland_protocols/BUILD.gn |  46 +++
+ .../wayland_protocols/presentation-time.xml   | 296 ++++++++++++++++++
+ .../wayland_protocols/wayland_protocols.h     |  37 +++
+ .../wayland_protocols/wayland_scanner.py      |  29 ++
+ 15 files changed, 893 insertions(+), 20 deletions(-)
+ create mode 100644 engine/src/flutter/shell/platform/linux/wayland_protocols/BUILD.gn
+ create mode 100644 engine/src/flutter/shell/platform/linux/wayland_protocols/presentation-time.xml
+ create mode 100644 engine/src/flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h
+ create mode 100644 engine/src/flutter/shell/platform/linux/wayland_protocols/wayland_scanner.py
+
+diff --git a/engine/src/flutter/shell/platform/linux/BUILD.gn b/engine/src/flutter/shell/platform/linux/BUILD.gn
+index 5447f9a4660..53c661991d3 100644
+--- a/engine/src/flutter/shell/platform/linux/BUILD.gn
++++ b/engine/src/flutter/shell/platform/linux/BUILD.gn
+@@ -209,6 +209,7 @@ source_set("flutter_linux_sources") {
+     "//flutter/shell/platform/common:common_cpp_isolate_scope",
+     "//flutter/shell/platform/common:common_cpp_switches",
+     "//flutter/shell/platform/embedder:embedder_headers",
++    "//flutter/shell/platform/linux/wayland_protocols",
+     "//flutter/third_party/rapidjson",
+   ]
+ }
+@@ -345,6 +346,7 @@ executable("flutter_linux_unittests") {
+     "//flutter/shell/platform/common:common_cpp_enums",
+     "//flutter/shell/platform/embedder:embedder_headers",
+     "//flutter/shell/platform/embedder:embedder_test_utils",
++    "//flutter/shell/platform/linux/wayland_protocols",
+     "//flutter/testing",
+   ]
+ }
+diff --git a/engine/src/flutter/shell/platform/linux/fl_engine.cc b/engine/src/flutter/shell/platform/linux/fl_engine.cc
+index cd744a43093..9df0888bf14 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_engine.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_engine.cc
+@@ -1006,6 +1006,16 @@ void fl_engine_set_vsync_window(FlEngine* self, GdkWindow* window) {
+   }
+ }
+ 
++void fl_engine_notify_vblank(FlEngine* self,
++                             gint64 time_ns,
++                             gint64 frame_interval_ns) {
++  g_return_if_fail(FL_IS_ENGINE(self));
++
++  if (self->vsync != nullptr) {
++    fl_vsync_notify_vblank(self->vsync, time_ns, frame_interval_ns);
++  }
++}
++
+ void fl_engine_set_implicit_view(FlEngine* self, FlRenderable* renderable) {
+   set_renderable(self, flutter::kFlutterImplicitViewId, renderable);
+ }
+diff --git a/engine/src/flutter/shell/platform/linux/fl_engine_private.h b/engine/src/flutter/shell/platform/linux/fl_engine_private.h
+index d70a5d5e0e9..658c56fecbc 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_engine_private.h
++++ b/engine/src/flutter/shell/platform/linux/fl_engine_private.h
+@@ -137,6 +137,20 @@ void fl_engine_notify_display_update(FlEngine* engine,
+  */
+ void fl_engine_set_vsync_window(FlEngine* engine, GdkWindow* window);
+ 
++/**
++ * fl_engine_notify_vblank:
++ * @engine: an #FlEngine.
++ * @time_ns: when a frame was shown, on the monotonic clock.
++ * @frame_interval_ns: the time between vblanks, or zero if not known.
++ *
++ * Notifies the engine of the vblank a frame was shown on, so frames are started
++ * in time with the monitor. Used on displays that only report the vblanks
++ * frames are shown on, e.g. Wayland.
++ */
++void fl_engine_notify_vblank(FlEngine* engine,
++                             gint64 time_ns,
++                             gint64 frame_interval_ns);
++
+ /**
+  * fl_engine_set_implicit_view:
+  * @engine: an #FlEngine.
+diff --git a/engine/src/flutter/shell/platform/linux/fl_subsurface.cc b/engine/src/flutter/shell/platform/linux/fl_subsurface.cc
+index 918db439872..5427d2692ca 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_subsurface.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_subsurface.cc
+@@ -6,33 +6,107 @@
+ 
+ #include <wayland-client.h>
+ 
++#include "flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h"
++
++static constexpr gint64 kNanosecondsPerSecond = 1000000000;
++
+ struct _FlSubsurface {
+   GObject parent_instance;
+ 
+   // Surface backing the subsurface and the subsurface itself.
+   struct wl_surface* surface;
+   struct wl_subsurface* subsurface;
++
++  struct wp_presentation* presentation;
++  GMutex feedback_mutex;
++  struct wp_presentation_feedback* feedback;
+ };
+ 
++enum { SIGNAL_PRESENTED, LAST_SIGNAL };
++
++static guint fl_subsurface_signals[LAST_SIGNAL];
++
+ G_DEFINE_TYPE(FlSubsurface, fl_subsurface, G_TYPE_OBJECT)
+ 
++static void clear_feedback(FlSubsurface* self) {
++  g_mutex_lock(&self->feedback_mutex);
++  g_clear_pointer(&self->feedback, wp_presentation_feedback_destroy);
++  g_mutex_unlock(&self->feedback_mutex);
++}
++
++static void feedback_sync_output(void* data,
++                                 struct wp_presentation_feedback* feedback,
++                                 struct wl_output* output) {}
++
++static void feedback_presented(void* data,
++                               struct wp_presentation_feedback* feedback,
++                               uint32_t tv_sec_hi,
++                               uint32_t tv_sec_lo,
++                               uint32_t tv_nsec,
++                               uint32_t refresh,
++                               uint32_t seq_hi,
++                               uint32_t seq_lo,
++                               uint32_t flags) {
++  FlSubsurface* self = FL_SUBSURFACE(data);
++
++  clear_feedback(self);
++
++  if ((flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC) == 0) {
++    return;
++  }
++
++  gint64 seconds = (static_cast<gint64>(tv_sec_hi) << 32) | tv_sec_lo;
++  gint64 time_ns = seconds * kNanosecondsPerSecond + tv_nsec;
++  g_signal_emit(self, fl_subsurface_signals[SIGNAL_PRESENTED], 0, time_ns,
++                static_cast<gint64>(refresh));
++}
++
++static void feedback_discarded(void* data,
++                               struct wp_presentation_feedback* feedback) {
++  clear_feedback(FL_SUBSURFACE(data));
++}
++
++static const struct wp_presentation_feedback_listener kFeedbackListener = {
++    .sync_output = feedback_sync_output,
++    .presented = feedback_presented,
++    .discarded = feedback_discarded,
++};
++
+ static void fl_subsurface_dispose(GObject* object) {
+   FlSubsurface* self = FL_SUBSURFACE(object);
+ 
++  clear_feedback(self);
+   g_clear_pointer(&self->subsurface, wl_subsurface_destroy);
+   g_clear_pointer(&self->surface, wl_surface_destroy);
+ 
+   G_OBJECT_CLASS(fl_subsurface_parent_class)->dispose(object);
+ }
+ 
++static void fl_subsurface_finalize(GObject* object) {
++  FlSubsurface* self = FL_SUBSURFACE(object);
++
++  g_mutex_clear(&self->feedback_mutex);
++
++  G_OBJECT_CLASS(fl_subsurface_parent_class)->finalize(object);
++}
++
+ static void fl_subsurface_class_init(FlSubsurfaceClass* klass) {
+-  G_OBJECT_CLASS(klass)->dispose = fl_subsurface_dispose;
++  GObjectClass* object_class = G_OBJECT_CLASS(klass);
++  object_class->dispose = fl_subsurface_dispose;
++  object_class->finalize = fl_subsurface_finalize;
++
++  fl_subsurface_signals[SIGNAL_PRESENTED] = g_signal_new(
++      "presented", fl_subsurface_get_type(), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
++      NULL, G_TYPE_NONE, 2, G_TYPE_INT64, G_TYPE_INT64);
+ }
+ 
+-static void fl_subsurface_init(FlSubsurface* self) {}
++static void fl_subsurface_init(FlSubsurface* self) {
++  g_mutex_init(&self->feedback_mutex);
++}
+ 
+ FlSubsurface* fl_subsurface_new(struct wl_compositor* compositor,
+                                 struct wl_subcompositor* subcompositor,
++                                struct wp_presentation* presentation,
+                                 struct wl_surface* parent_surface) {
+   FlSubsurface* self =
+       FL_SUBSURFACE(g_object_new(fl_subsurface_get_type(), nullptr));
+@@ -41,6 +115,7 @@ FlSubsurface* fl_subsurface_new(struct wl_compositor* compositor,
+   self->subsurface = wl_subcompositor_get_subsurface(
+       subcompositor, self->surface, parent_surface);
+   wl_subsurface_set_sync(self->subsurface);
++  self->presentation = presentation;
+ 
+   // Give the subsurface an empty input region so pointer, touch and keyboard
+   // events pass through to the parent (GTK) surface, which handles all input
+@@ -61,3 +136,20 @@ void fl_subsurface_set_position(FlSubsurface* self, gint x, gint y) {
+   g_return_if_fail(FL_IS_SUBSURFACE(self));
+   wl_subsurface_set_position(self->subsurface, x, y);
+ }
++
++void fl_subsurface_request_presentation_time(FlSubsurface* self) {
++  g_return_if_fail(FL_IS_SUBSURFACE(self));
++
++  if (self->presentation == nullptr) {
++    return;
++  }
++
++  g_mutex_lock(&self->feedback_mutex);
++  if (self->feedback == nullptr) {
++    self->feedback =
++        wp_presentation_feedback(self->presentation, self->surface);
++    wp_presentation_feedback_add_listener(self->feedback, &kFeedbackListener,
++                                          self);
++  }
++  g_mutex_unlock(&self->feedback_mutex);
++}
+diff --git a/engine/src/flutter/shell/platform/linux/fl_subsurface.h b/engine/src/flutter/shell/platform/linux/fl_subsurface.h
+index 17af5b6b186..99bc2fa4784 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_subsurface.h
++++ b/engine/src/flutter/shell/platform/linux/fl_subsurface.h
+@@ -10,6 +10,7 @@
+ struct wl_compositor;
+ struct wl_subcompositor;
+ struct wl_surface;
++struct wp_presentation;
+ 
+ G_BEGIN_DECLS
+ 
+@@ -21,12 +22,17 @@ G_DECLARE_FINAL_TYPE(FlSubsurface, fl_subsurface, FL, SUBSURFACE, GObject)
+  * #FlSubsurface manages a Wayland subsurface attached to another Wayland
+  * surface. It is used to render Flutter content directly to a Wayland surface,
+  * independently of the GTK widget hierarchy.
++ *
++ * The #FlSubsurface::presented signal is emitted on the GTK thread when a
++ * commit requested with fl_subsurface_request_presentation_time() is shown.
+  */
+ 
+ /**
+  * fl_subsurface_new:
+  * @compositor: the Wayland compositor to create the surface with.
+  * @subcompositor: the Wayland subcompositor to create the subsurface with.
++ * @presentation: (allow-none): the Wayland presentation-time global, reporting
++ * times on the monotonic clock.
+  * @parent_surface: the Wayland surface to attach the subsurface to.
+  *
+  * Creates a new Wayland subsurface on @parent_surface.
+@@ -35,6 +41,7 @@ G_DECLARE_FINAL_TYPE(FlSubsurface, fl_subsurface, FL, SUBSURFACE, GObject)
+  */
+ FlSubsurface* fl_subsurface_new(struct wl_compositor* compositor,
+                                 struct wl_subcompositor* subcompositor,
++                                struct wp_presentation* presentation,
+                                 struct wl_surface* parent_surface);
+ 
+ /**
+@@ -57,6 +64,17 @@ struct wl_surface* fl_subsurface_get_surface(FlSubsurface* subsurface);
+  */
+ void fl_subsurface_set_position(FlSubsurface* subsurface, gint x, gint y);
+ 
++/**
++ * fl_subsurface_request_presentation_time:
++ * @subsurface: an #FlSubsurface.
++ *
++ * Requests the #FlSubsurface::presented signal to be emitted when the next
++ * commit of the surface is shown on a vblank. Does nothing while a request is
++ * pending, or if the compositor doesn't report presentation times. May be
++ * called from any thread.
++ */
++void fl_subsurface_request_presentation_time(FlSubsurface* subsurface);
++
+ G_END_DECLS
+ 
+ #endif  // FLUTTER_SHELL_PLATFORM_LINUX_FL_SUBSURFACE_H_
+diff --git a/engine/src/flutter/shell/platform/linux/fl_subsurface_test.cc b/engine/src/flutter/shell/platform/linux/fl_subsurface_test.cc
+index 16f27fa384b..f6eeeba1dec 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_subsurface_test.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_subsurface_test.cc
+@@ -8,10 +8,29 @@
+ 
+ #include "flutter/shell/platform/linux/fl_wayland_display.h"
+ #include "flutter/shell/platform/linux/testing/wayland_test.h"
++#include "flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h"
+ 
+ using flutter::testing::fl_mock_wayland_free_surface;
+ using flutter::testing::fl_mock_wayland_get_display;
+ using flutter::testing::fl_mock_wayland_get_surface;
++using flutter::testing::fl_mock_wayland_send_discarded;
++using flutter::testing::fl_mock_wayland_send_presented;
++
++typedef struct {
++  int count;
++  gint64 time_ns;
++  gint64 frame_interval_ns;
++} Presented;
++
++static void presented_cb(FlSubsurface* subsurface,
++                         gint64 time_ns,
++                         gint64 frame_interval_ns,
++                         gpointer user_data) {
++  Presented* presented = static_cast<Presented*>(user_data);
++  presented->count++;
++  presented->time_ns = time_ns;
++  presented->frame_interval_ns = frame_interval_ns;
++}
+ 
+ class FlSubsurfaceTest : public flutter::testing::WaylandTest {
+  protected:
+@@ -90,3 +109,106 @@ TEST_F(FlSubsurfaceTest, Destroy) {
+ 
+   g_object_unref(subsurface);
+ }
++
++TEST_F(FlSubsurfaceTest, RequestPresentationTime) {
++  g_autoptr(FlSubsurface) subsurface = CreateSubsurface();
++  ASSERT_NE(subsurface, nullptr);
++
++  EXPECT_CALL(wayland, Request(::testing::StrEq("wp_presentation"),
++                               WP_PRESENTATION_FEEDBACK));
++  EXPECT_CALL(wayland,
++              CreateObject(::testing::StrEq("wp_presentation_feedback")));
++
++  fl_subsurface_request_presentation_time(subsurface);
++}
++
++// Only one commit is waited for at a time.
++TEST_F(FlSubsurfaceTest, RequestPresentationTimeWhilePending) {
++  g_autoptr(FlSubsurface) subsurface = CreateSubsurface();
++  ASSERT_NE(subsurface, nullptr);
++
++  EXPECT_CALL(wayland,
++              CreateObject(::testing::StrEq("wp_presentation_feedback")));
++
++  fl_subsurface_request_presentation_time(subsurface);
++  fl_subsurface_request_presentation_time(subsurface);
++}
++
++TEST_F(FlSubsurfaceTest, Presented) {
++  g_autoptr(FlSubsurface) subsurface = CreateSubsurface();
++  ASSERT_NE(subsurface, nullptr);
++  Presented presented = {};
++  g_signal_connect(subsurface, "presented", G_CALLBACK(presented_cb),
++                   &presented);
++
++  fl_subsurface_request_presentation_time(subsurface);
++
++  // The seconds don't fit in 32 bits, so are sent in two halves.
++  uint64_t time_ns = ((G_GUINT64_CONSTANT(1) << 33) + 5) * 1000000000 + 123;
++  EXPECT_CALL(wayland,
++              DestroyObject(::testing::StrEq("wp_presentation_feedback")))
++      .RetiresOnSaturation();
++  fl_mock_wayland_send_presented(time_ns, 6944444,
++                                 WP_PRESENTATION_FEEDBACK_KIND_VSYNC |
++                                     WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK);
++
++  EXPECT_EQ(presented.count, 1);
++  EXPECT_EQ(presented.time_ns, static_cast<gint64>(time_ns));
++  EXPECT_EQ(presented.frame_interval_ns, 6944444);
++
++  EXPECT_CALL(wayland,
++              CreateObject(::testing::StrEq("wp_presentation_feedback")));
++  fl_subsurface_request_presentation_time(subsurface);
++}
++
++// Times of commits that weren't shown on a vblank can't be used to predict
++// vblanks.
++TEST_F(FlSubsurfaceTest, PresentedWithoutVsync) {
++  g_autoptr(FlSubsurface) subsurface = CreateSubsurface();
++  ASSERT_NE(subsurface, nullptr);
++  Presented presented = {};
++  g_signal_connect(subsurface, "presented", G_CALLBACK(presented_cb),
++                   &presented);
++
++  fl_subsurface_request_presentation_time(subsurface);
++
++  EXPECT_CALL(wayland,
++              DestroyObject(::testing::StrEq("wp_presentation_feedback")))
++      .RetiresOnSaturation();
++  fl_mock_wayland_send_presented(1000000000, 6944444, 0);
++
++  EXPECT_EQ(presented.count, 0);
++}
++
++TEST_F(FlSubsurfaceTest, Discarded) {
++  g_autoptr(FlSubsurface) subsurface = CreateSubsurface();
++  ASSERT_NE(subsurface, nullptr);
++  Presented presented = {};
++  g_signal_connect(subsurface, "presented", G_CALLBACK(presented_cb),
++                   &presented);
++
++  fl_subsurface_request_presentation_time(subsurface);
++
++  EXPECT_CALL(wayland,
++              DestroyObject(::testing::StrEq("wp_presentation_feedback")))
++      .RetiresOnSaturation();
++  fl_mock_wayland_send_discarded();
++
++  EXPECT_EQ(presented.count, 0);
++
++  EXPECT_CALL(wayland,
++              CreateObject(::testing::StrEq("wp_presentation_feedback")));
++  fl_subsurface_request_presentation_time(subsurface);
++}
++
++TEST_F(FlSubsurfaceTest, DestroyWithPendingPresentationTime) {
++  FlSubsurface* subsurface = CreateSubsurface();
++  ASSERT_NE(subsurface, nullptr);
++
++  fl_subsurface_request_presentation_time(subsurface);
++
++  EXPECT_CALL(wayland,
++              DestroyObject(::testing::StrEq("wp_presentation_feedback")));
++
++  g_object_unref(subsurface);
++}
+diff --git a/engine/src/flutter/shell/platform/linux/fl_view_renderer_subsurface.cc b/engine/src/flutter/shell/platform/linux/fl_view_renderer_subsurface.cc
+index 2fb99cdc35b..02a8f271a38 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_view_renderer_subsurface.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_view_renderer_subsurface.cc
+@@ -131,6 +131,12 @@ static void update_subsurface_position(FlViewRendererSubsurface* self) {
+   fl_subsurface_set_position(self->subsurface, x, y);
+ }
+ 
++static void subsurface_presented_cb(FlViewRendererSubsurface* self,
++                                    gint64 time_ns,
++                                    gint64 frame_interval_ns) {
++  fl_engine_notify_vblank(self->engine, time_ns, frame_interval_ns);
++}
++
+ // Make a subsurface on @parent_surface and an EGL context that presents frames
+ // to it. Must be called with the frame mutex held, as the raster thread
+ // presents to these objects.
+@@ -146,6 +152,9 @@ static void create_subsurface(FlViewRendererSubsurface* self,
+ 
+   self->subsurface =
+       fl_wayland_display_create_subsurface(wayland_display, parent_surface);
++  g_signal_connect_object(self->subsurface, "presented",
++                          G_CALLBACK(subsurface_presented_cb), self,
++                          G_CONNECT_SWAPPED);
+   update_subsurface_position(self);
+ 
+   GtkAllocation allocation;
+@@ -415,6 +424,7 @@ static void fl_view_renderer_subsurface_present_layers(
+   // context. This reads the engine's frame texture directly, as the subsurface
+   // context shares resources with the engine.
+   if (width > 0 && height > 0) {
++    fl_subsurface_request_presentation_time(self->subsurface);
+     fl_subsurface_egl_present(self->egl,
+                               fl_framebuffer_get_texture_id(self->framebuffer),
+                               width, height, fence);
+diff --git a/engine/src/flutter/shell/platform/linux/fl_wayland_display.cc b/engine/src/flutter/shell/platform/linux/fl_wayland_display.cc
+index 6285943a627..6b30045ec0a 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_wayland_display.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_wayland_display.cc
+@@ -5,8 +5,11 @@
+ #include "flutter/shell/platform/linux/fl_wayland_display.h"
+ 
+ #include <gdk/gdkwayland.h>
++#include <time.h>
+ #include <wayland-client.h>
+ 
++#include "flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h"
++
+ // Key used to attach the #FlWaylandDisplay to the #GdkDisplay it was created
+ // for, so the Wayland globals are only bound once per display.
+ static const char* kWaylandDisplayKey = "fl-wayland-display";
+@@ -17,10 +20,24 @@ struct _FlWaylandDisplay {
+   // Wayland globals used to create subsurfaces.
+   struct wl_compositor* compositor;
+   struct wl_subcompositor* subcompositor;
++
++  struct wp_presentation* presentation;
++  gboolean presentation_clock_is_monotonic;
+ };
+ 
+ G_DEFINE_TYPE(FlWaylandDisplay, fl_wayland_display, G_TYPE_OBJECT)
+ 
++static void presentation_clock_id(void* data,
++                                  struct wp_presentation* presentation,
++                                  uint32_t clock_id) {
++  FlWaylandDisplay* self = FL_WAYLAND_DISPLAY(data);
++  self->presentation_clock_is_monotonic = clock_id == CLOCK_MONOTONIC;
++}
++
++static const struct wp_presentation_listener kPresentationListener = {
++    .clock_id = presentation_clock_id,
++};
++
+ // Wayland registry handling.
+ static void registry_global(void* data,
+                             struct wl_registry* registry,
+@@ -34,6 +51,11 @@ static void registry_global(void* data,
+   } else if (g_strcmp0(interface, wl_subcompositor_interface.name) == 0) {
+     self->subcompositor = static_cast<struct wl_subcompositor*>(
+         wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
++  } else if (g_strcmp0(interface, wp_presentation_interface.name) == 0) {
++    self->presentation = static_cast<struct wp_presentation*>(
++        wl_registry_bind(registry, name, &wp_presentation_interface, 1));
++    wp_presentation_add_listener(self->presentation, &kPresentationListener,
++                                 self);
+   }
+ }
+ 
+@@ -55,12 +77,22 @@ static gboolean bind_globals(FlWaylandDisplay* self,
+   wl_display_roundtrip(display);
+   wl_registry_destroy(registry);
+ 
++  // Presentation times are compared to the monotonic clock, so they can only be
++  // used if they are on it. The clock is sent once wp_presentation is bound.
++  if (self->presentation != nullptr) {
++    wl_display_roundtrip(display);
++    if (!self->presentation_clock_is_monotonic) {
++      g_clear_pointer(&self->presentation, wp_presentation_destroy);
++    }
++  }
++
+   return self->compositor != nullptr && self->subcompositor != nullptr;
+ }
+ 
+ static void fl_wayland_display_dispose(GObject* object) {
+   FlWaylandDisplay* self = FL_WAYLAND_DISPLAY(object);
+ 
++  g_clear_pointer(&self->presentation, wp_presentation_destroy);
+   g_clear_pointer(&self->subcompositor, wl_subcompositor_destroy);
+   g_clear_pointer(&self->compositor, wl_compositor_destroy);
+ 
+@@ -115,5 +147,5 @@ FlSubsurface* fl_wayland_display_create_subsurface(
+   g_return_val_if_fail(FL_IS_WAYLAND_DISPLAY(self), nullptr);
+ 
+   return fl_subsurface_new(self->compositor, self->subcompositor,
+-                           parent_surface);
++                           self->presentation, parent_surface);
+ }
+diff --git a/engine/src/flutter/shell/platform/linux/fl_wayland_display_test.cc b/engine/src/flutter/shell/platform/linux/fl_wayland_display_test.cc
+index 6aedbc2afeb..e84685c8a9c 100644
+--- a/engine/src/flutter/shell/platform/linux/fl_wayland_display_test.cc
++++ b/engine/src/flutter/shell/platform/linux/fl_wayland_display_test.cc
+@@ -83,3 +83,65 @@ TEST_F(FlWaylandDisplayTest, CreateSubsurface) {
+ 
+   fl_mock_wayland_free_surface(parent_surface);
+ }
++
++// Presentation times are requested with the wp_presentation global.
++TEST_F(FlWaylandDisplayTest, PresentationTime) {
++  g_autoptr(FlWaylandDisplay) display =
++      fl_wayland_display_open(fl_mock_wayland_get_display());
++  ASSERT_NE(display, nullptr);
++  struct wl_surface* parent_surface = fl_mock_wayland_get_surface();
++  g_autoptr(FlSubsurface) subsurface =
++      fl_wayland_display_create_subsurface(display, parent_surface);
++
++  EXPECT_CALL(wayland,
++              CreateObject(::testing::StrEq("wp_presentation_feedback")));
++
++  fl_subsurface_request_presentation_time(subsurface);
++
++  g_clear_object(&subsurface);
++  fl_mock_wayland_free_surface(parent_surface);
++}
++
++TEST_F(FlWaylandDisplayTest, PresentationTimeNotSupported) {
++  wayland.has_presentation = false;
++
++  g_autoptr(FlWaylandDisplay) display =
++      fl_wayland_display_open(fl_mock_wayland_get_display());
++  ASSERT_NE(display, nullptr);
++  EXPECT_FALSE(HasReceivedLogLevel(G_LOG_LEVEL_WARNING));
++  struct wl_surface* parent_surface = fl_mock_wayland_get_surface();
++  g_autoptr(FlSubsurface) subsurface =
++      fl_wayland_display_create_subsurface(display, parent_surface);
++
++  EXPECT_CALL(wayland,
++              CreateObject(::testing::StrEq("wp_presentation_feedback")))
++      .Times(0);
++
++  fl_subsurface_request_presentation_time(subsurface);
++
++  g_clear_object(&subsurface);
++  fl_mock_wayland_free_surface(parent_surface);
++}
++
++// Presentation times have to be on the monotonic clock to time frames with.
++TEST_F(FlWaylandDisplayTest, PresentationTimeOnOtherClock) {
++  wayland.presentation_clock = CLOCK_REALTIME;
++
++  EXPECT_CALL(wayland, DestroyObject(::testing::StrEq("wp_presentation")));
++
++  g_autoptr(FlWaylandDisplay) display =
++      fl_wayland_display_open(fl_mock_wayland_get_display());
++  ASSERT_NE(display, nullptr);
++  struct wl_surface* parent_surface = fl_mock_wayland_get_surface();
++  g_autoptr(FlSubsurface) subsurface =
++      fl_wayland_display_create_subsurface(display, parent_surface);
++
++  EXPECT_CALL(wayland,
++              CreateObject(::testing::StrEq("wp_presentation_feedback")))
++      .Times(0);
++
++  fl_subsurface_request_presentation_time(subsurface);
++
++  g_clear_object(&subsurface);
++  fl_mock_wayland_free_surface(parent_surface);
++}
+diff --git a/engine/src/flutter/shell/platform/linux/testing/mock_wayland.cc b/engine/src/flutter/shell/platform/linux/testing/mock_wayland.cc
+index 08c477a22ff..136a477f48b 100644
+--- a/engine/src/flutter/shell/platform/linux/testing/mock_wayland.cc
++++ b/engine/src/flutter/shell/platform/linux/testing/mock_wayland.cc
+@@ -9,6 +9,8 @@
+ 
+ #include <vector>
+ 
++#include "flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h"
++
+ using namespace flutter::testing;
+ 
+ // The fake object all Wayland proxies are made of. libwayland's struct wl_proxy
+@@ -33,9 +35,17 @@ static MockWayland* mock = nullptr;
+ // Registries that have been created and are waiting to be sent the globals.
+ static std::vector<MockProxy*>* pending_registries = nullptr;
+ 
++// wp_presentation objects that are waiting to be sent the clock.
++static std::vector<MockProxy*>* pending_presentations = nullptr;
++
++// wp_presentation_feedback objects that are waiting to be sent an event.
++static std::vector<MockProxy*>* pending_feedbacks = nullptr;
++
+ MockWayland::MockWayland() {
+   mock = this;
+   pending_registries = new std::vector<MockProxy*>();
++  pending_presentations = new std::vector<MockProxy*>();
++  pending_feedbacks = new std::vector<MockProxy*>();
+ }
+ 
+ MockWayland::~MockWayland() {
+@@ -44,6 +54,30 @@ MockWayland::~MockWayland() {
+   }
+   delete pending_registries;
+   pending_registries = nullptr;
++  delete pending_presentations;
++  pending_presentations = nullptr;
++  delete pending_feedbacks;
++  pending_feedbacks = nullptr;
++}
++
++static void remove_pending(std::vector<MockProxy*>* pending, MockProxy* proxy) {
++  if (pending == nullptr) {
++    return;
++  }
++  for (auto it = pending->begin(); it != pending->end(); it++) {
++    if (*it == proxy) {
++      pending->erase(it);
++      return;
++    }
++  }
++}
++
++static std::vector<MockProxy*> take_pending(std::vector<MockProxy*>* pending) {
++  std::vector<MockProxy*> proxies;
++  if (pending != nullptr) {
++    proxies.swap(*pending);
++  }
++  return proxies;
+ }
+ 
+ static MockProxy* proxy_new(const struct wl_interface* interface,
+@@ -88,9 +122,42 @@ void flutter::testing::fl_mock_wayland_free_surface(
+   delete reinterpret_cast<MockProxy*>(surface);
+ }
+ 
++void flutter::testing::fl_mock_wayland_send_presented(uint64_t time_ns,
++                                                      uint32_t refresh_ns,
++                                                      uint32_t flags) {
++  uint64_t seconds = time_ns / 1000000000;
++  uint32_t nanoseconds = time_ns % 1000000000;
++  for (MockProxy* feedback : take_pending(pending_feedbacks)) {
++    const struct wp_presentation_feedback_listener* listener =
++        reinterpret_cast<const struct wp_presentation_feedback_listener*>(
++            feedback->listener);
++    if (listener != nullptr) {
++      listener->presented(
++          feedback->listener_data,
++          reinterpret_cast<struct wp_presentation_feedback*>(feedback),
++          seconds >> 32, seconds & 0xffffffff, nanoseconds, refresh_ns, 0, 0,
++          flags);
++    }
++  }
++}
++
++void flutter::testing::fl_mock_wayland_send_discarded() {
++  for (MockProxy* feedback : take_pending(pending_feedbacks)) {
++    const struct wp_presentation_feedback_listener* listener =
++        reinterpret_cast<const struct wp_presentation_feedback_listener*>(
++            feedback->listener);
++    if (listener != nullptr) {
++      listener->discarded(
++          feedback->listener_data,
++          reinterpret_cast<struct wp_presentation_feedback*>(feedback));
++    }
++  }
++}
++
+ extern "C" {
+ 
+-// Creates the object a request that has a "new_id" argument returns.
++// Creates the object a request that has a "new_id" argument returns. Requests
++// that don't create an object have no [interface].
+ static struct wl_proxy* marshal_constructor(
+     struct wl_proxy* proxy,
+     uint32_t opcode,
+@@ -102,12 +169,22 @@ static struct wl_proxy* marshal_constructor(
+     mock->Request(proxy_interface_name(mock_proxy), opcode);
+   }
+ 
++  if (interface == nullptr) {
++    return nullptr;
++  }
++
+   MockProxy* new_proxy = proxy_new(interface, version);
+   if (mock != nullptr) {
+     mock->CreateObject(interface->name);
+   }
+   if (interface == &wl_registry_interface && pending_registries != nullptr) {
+     pending_registries->push_back(new_proxy);
++  } else if (interface == &wp_presentation_interface &&
++             pending_presentations != nullptr) {
++    pending_presentations->push_back(new_proxy);
++  } else if (interface == &wp_presentation_feedback_interface &&
++             pending_feedbacks != nullptr) {
++    pending_feedbacks->push_back(new_proxy);
+   }
+ 
+   return reinterpret_cast<struct wl_proxy*>(new_proxy);
+@@ -138,7 +215,7 @@ struct wl_proxy* wl_proxy_marshal_constructor_versioned(
+   return marshal_constructor(proxy, opcode, interface, version);
+ }
+ 
+-#ifdef WL_MARSHAL_FLAG_DESTROY
++#if defined(WL_MARSHAL_FLAG_DESTROY) && !defined(wl_proxy_marshal_flags)
+ // Used by libwayland 1.19.91 and later, which route every request through this
+ // function instead of the ones above.
+ struct wl_proxy* wl_proxy_marshal_flags(struct wl_proxy* proxy,
+@@ -167,15 +244,9 @@ struct wl_proxy* wl_proxy_marshal_flags(struct wl_proxy* proxy,
+ 
+ void wl_proxy_destroy(struct wl_proxy* proxy) {
+   MockProxy* mock_proxy = reinterpret_cast<MockProxy*>(proxy);
+-  if (pending_registries != nullptr) {
+-    for (auto it = pending_registries->begin(); it != pending_registries->end();
+-         it++) {
+-      if (*it == mock_proxy) {
+-        pending_registries->erase(it);
+-        break;
+-      }
+-    }
+-  }
++  remove_pending(pending_registries, mock_proxy);
++  remove_pending(pending_presentations, mock_proxy);
++  remove_pending(pending_feedbacks, mock_proxy);
+   proxy_free(mock_proxy);
+ }
+ 
+@@ -193,15 +264,13 @@ uint32_t wl_proxy_get_version(struct wl_proxy* proxy) {
+ }
+ 
+ int wl_display_roundtrip(struct wl_display* display) {
+-  if (pending_registries == nullptr) {
+-    return 0;
+-  }
++  // wp_presentation objects bound by the registry listeners below are sent the
++  // clock in the next roundtrip, as with a real compositor.
++  std::vector<MockProxy*> presentations = take_pending(pending_presentations);
+ 
+   // Send the globals to any registry that has been created since the last
+   // roundtrip, as a real compositor does when a registry is bound.
+-  std::vector<MockProxy*> registries;
+-  registries.swap(*pending_registries);
+-  for (MockProxy* registry : registries) {
++  for (MockProxy* registry : take_pending(pending_registries)) {
+     if (registry->listener == nullptr) {
+       continue;
+     }
+@@ -219,6 +288,22 @@ int wl_display_roundtrip(struct wl_display* display) {
+       listener->global(registry->listener_data, registry_proxy, name++,
+                        wl_subcompositor_interface.name, 1);
+     }
++    if (mock == nullptr || mock->has_presentation) {
++      listener->global(registry->listener_data, registry_proxy, name++,
++                       wp_presentation_interface.name, 1);
++    }
++  }
++
++  for (MockProxy* presentation : presentations) {
++    const struct wp_presentation_listener* listener =
++        reinterpret_cast<const struct wp_presentation_listener*>(
++            presentation->listener);
++    if (listener != nullptr) {
++      listener->clock_id(
++          presentation->listener_data,
++          reinterpret_cast<struct wp_presentation*>(presentation),
++          mock != nullptr ? mock->presentation_clock : CLOCK_MONOTONIC);
++    }
+   }
+ 
+   return 0;
+diff --git a/engine/src/flutter/shell/platform/linux/testing/mock_wayland.h b/engine/src/flutter/shell/platform/linux/testing/mock_wayland.h
+index dea633bf7cc..0be18e8bf16 100644
+--- a/engine/src/flutter/shell/platform/linux/testing/mock_wayland.h
++++ b/engine/src/flutter/shell/platform/linux/testing/mock_wayland.h
+@@ -5,6 +5,8 @@
+ #ifndef FLUTTER_SHELL_PLATFORM_LINUX_TESTING_MOCK_WAYLAND_H_
+ #define FLUTTER_SHELL_PLATFORM_LINUX_TESTING_MOCK_WAYLAND_H_
+ 
++#include <time.h>
++
+ #include <cstdint>
+ 
+ #include "gmock/gmock.h"
+@@ -47,6 +49,12 @@ class MockWayland {
+   bool has_compositor = true;
+   bool has_subcompositor = true;
+ 
++  // Set to false to make the compositor not advertise wp_presentation.
++  bool has_presentation = true;
++
++  // The clock wp_presentation reports times on.
++  uint32_t presentation_clock = CLOCK_MONOTONIC;
++
+   // Set to true to make wl_egl_window_create() fail.
+   bool egl_window_create_fails = false;
+ };
+@@ -60,6 +68,16 @@ struct wl_surface* fl_mock_wayland_get_surface();
+ // Releases a surface returned by fl_mock_wayland_get_surface().
+ void fl_mock_wayland_free_surface(struct wl_surface* surface);
+ 
++// Sends wp_presentation_feedback.presented to the feedback objects that have
++// not been sent an event yet.
++void fl_mock_wayland_send_presented(uint64_t time_ns,
++                                    uint32_t refresh_ns,
++                                    uint32_t flags);
++
++// Sends wp_presentation_feedback.discarded to the feedback objects that have
++// not been sent an event yet.
++void fl_mock_wayland_send_discarded();
++
+ }  // namespace testing
+ }  // namespace flutter
+ 
+diff --git a/engine/src/flutter/shell/platform/linux/wayland_protocols/BUILD.gn b/engine/src/flutter/shell/platform/linux/wayland_protocols/BUILD.gn
+new file mode 100644
+index 00000000000..7999ee83f38
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/wayland_protocols/BUILD.gn
+@@ -0,0 +1,46 @@
++# Copyright 2013 The Flutter Authors. All rights reserved.
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++# Generates the client code for the Wayland protocol in [protocol].xml.
++template("wayland_protocol") {
++  generate_target_name = "${target_name}_generate"
++  header = "$target_gen_dir/${invoker.protocol}-client-protocol.h"
++  code = "$target_gen_dir/${invoker.protocol}-protocol.c"
++
++  action(generate_target_name) {
++    script = "wayland_scanner.py"
++    sources = [ "${invoker.protocol}.xml" ]
++    outputs = [
++      header,
++      code,
++    ]
++    args = [
++      "--protocol",
++      rebase_path(sources[0], root_build_dir),
++      "--header",
++      rebase_path(header, root_build_dir),
++      "--code",
++      rebase_path(code, root_build_dir),
++    ]
++  }
++
++  source_set(target_name) {
++    sources = [
++      code,
++      header,
++    ]
++    configs += [ "//flutter/shell/platform/linux/config:wayland_client" ]
++    deps = [ ":$generate_target_name" ]
++  }
++}
++
++wayland_protocol("presentation_time") {
++  protocol = "presentation-time"
++}
++
++source_set("wayland_protocols") {
++  public = [ "wayland_protocols.h" ]
++  public_configs = [ "//flutter/shell/platform/linux/config:wayland_client" ]
++  public_deps = [ ":presentation_time" ]
++}
+diff --git a/engine/src/flutter/shell/platform/linux/wayland_protocols/presentation-time.xml b/engine/src/flutter/shell/platform/linux/wayland_protocols/presentation-time.xml
+new file mode 100644
+index 00000000000..2ce9d8d520b
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/wayland_protocols/presentation-time.xml
+@@ -0,0 +1,296 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="presentation_time">
++<!-- wrap:70 -->
++
++  <copyright>
++    Copyright © 2013-2014 Collabora, Ltd.
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <interface name="wp_presentation" version="3">
++    <description summary="timed presentation related wl_surface requests">
++
++<!-- Introduction -->
++
++      The main feature of this interface is accurate presentation
++      timing feedback to ensure smooth video playback while maintaining
++      audio/video synchronization. Some features use the concept of a
++      presentation clock, which is defined in the
++      presentation.clock_id event.
++
++      A content update for a wl_surface is submitted by a
++      wl_surface.commit request. Request 'feedback' associates with
++      the wl_surface.commit and provides feedback on the content
++      update, particularly the final realized presentation time.
++
++<!-- Completing presentation -->
++
++      When the final realized presentation time is available, e.g.
++      after a framebuffer flip completes, the requested
++      presentation_feedback.presented events are sent. The final
++      presentation time can differ from the compositor's predicted
++      display update time and the update's target time, especially
++      when the compositor misses its target vertical blanking period.
++    </description>
++
++    <enum name="error">
++      <description summary="fatal presentation errors">
++        These fatal protocol errors may be emitted in response to
++        illegal presentation requests.
++      </description>
++      <entry name="invalid_timestamp" value="0"
++             summary="invalid value in tv_nsec"/>
++      <entry name="invalid_flag" value="1"
++             summary="invalid flag"/>
++    </enum>
++
++    <request name="destroy" type="destructor">
++      <description summary="unbind from the presentation interface">
++        Informs the server that the client will no longer be using
++        this protocol object. Existing objects created by this object
++        are not affected.
++      </description>
++    </request>
++
++    <request name="feedback">
++      <description summary="request presentation feedback information">
++        Request presentation feedback for the current content submission
++        on the given surface. This creates a new presentation_feedback
++        object, which will deliver the feedback information once. If
++        multiple presentation_feedback objects are created for the same
++        submission, they will all deliver the same information.
++
++        For details on what information is returned, see the
++        presentation_feedback interface.
++      </description>
++      <arg name="surface" type="object" interface="wl_surface"
++           summary="target surface"/>
++      <arg name="callback" type="new_id" interface="wp_presentation_feedback"
++           summary="new feedback object"/>
++    </request>
++
++    <event name="clock_id">
++      <description summary="clock ID for timestamps">
++        This event tells the client in which clock domain the
++        compositor interprets the timestamps used by the presentation
++        extension. This clock is called the presentation clock.
++
++        The compositor sends this event when the client binds to the
++        presentation interface. The presentation clock does not change
++        during the lifetime of the client connection.
++
++        The clock identifier is platform dependent. On POSIX platforms, the
++        identifier value is one of the clockid_t values accepted by
++        clock_gettime(). clock_gettime() is defined by POSIX.1-2001.
++
++        Timestamps in this clock domain are expressed as tv_sec_hi,
++        tv_sec_lo, tv_nsec triples, each component being an unsigned
++        32-bit value. Whole seconds are in tv_sec which is a 64-bit
++        value combined from tv_sec_hi and tv_sec_lo, and the
++        additional fractional part in tv_nsec as nanoseconds. Hence,
++        for valid timestamps tv_nsec must be in [0, 999999999].
++
++        Note that clock_id applies only to the presentation clock,
++        and implies nothing about e.g. the timestamps used in the
++        Wayland core protocol input events.
++
++        Compositors should prefer a clock which does not jump and is
++        not slewed e.g. by NTP. The absolute value of the clock is
++        irrelevant. Precision of one millisecond or better is
++        recommended. Clients must be able to query the current clock
++        value directly, not by asking the compositor.
++      </description>
++      <arg name="clk_id" type="uint" summary="platform clock identifier"/>
++    </event>
++
++  </interface>
++
++  <interface name="wp_presentation_feedback" version="3">
++    <description summary="presentation time feedback event">
++      A presentation_feedback object returns an indication that a
++      wl_surface content update has become visible to the user.
++      One object corresponds to one content update submission
++      (wl_surface.commit). There are two possible outcomes: the
++      content update is presented to the user, and a presentation
++      timestamp delivered; or, the user did not see the content
++      update because it was superseded or its surface destroyed,
++      and the content update is discarded.
++
++      Once a presentation_feedback object has delivered a 'presented'
++      or 'discarded' event it is automatically destroyed.
++    </description>
++
++    <event name="sync_output">
++      <description summary="presentation synchronized to this output">
++        As presentation can be synchronized to only one output at a
++        time, this event tells which output it was. This event is only
++        sent prior to the presented event.
++
++        As clients may bind to the same global wl_output multiple
++        times, this event is sent for each bound instance that matches
++        the synchronized output. If a client has not bound to the
++        right wl_output global at all, this event is not sent.
++      </description>
++      <arg name="output" type="object" interface="wl_output"
++           summary="presentation output"/>
++    </event>
++
++    <enum name="kind" bitfield="true">
++      <description summary="bitmask of flags in presented event">
++        These flags provide information about how the presentation of
++        the related content update was done. The intent is to help
++        clients assess the reliability of the feedback and the visual
++        quality with respect to possible tearing and timings.
++      </description>
++      <entry name="vsync" value="0x1">
++        <description summary="presentation was vsync'd">
++          The presentation was synchronized to the "vertical retrace" by
++          the display hardware such that tearing does not happen.
++          Relying on software scheduling is not acceptable for this
++          flag. If presentation is done by a copy to the active
++          frontbuffer, then it must guarantee that tearing cannot
++          happen.
++        </description>
++      </entry>
++      <entry name="hw_clock" value="0x2">
++        <description summary="hardware provided the presentation timestamp">
++          The display hardware provided measurements that the hardware
++          driver converted into a presentation timestamp. Sampling a
++          clock in software is not acceptable for this flag.
++        </description>
++      </entry>
++      <entry name="hw_completion" value="0x4">
++        <description summary="hardware signalled the start of the presentation">
++          The display hardware signalled that it started using the new
++          image content. The opposite of this is e.g. a timer being used
++          to guess when the display hardware has switched to the new
++          image content.
++        </description>
++      </entry>
++      <entry name="zero_copy" value="0x8">
++        <description summary="presentation was done zero-copy">
++          The presentation of this update was done zero-copy. This means
++          the buffer from the client was given to display hardware as
++          is, without copying it. Compositing with OpenGL counts as
++          copying, even if textured directly from the client buffer.
++          Possible zero-copy cases include direct scanout of a
++          fullscreen surface and a surface on a hardware overlay.
++        </description>
++      </entry>
++      <entry name="fixed_rate" value="0x10" since="3">
++        <description summary="presentation is at a fixed refresh rate">
++          The display hardware is operating at a fixed refresh rate.
++          The presentation was aligned to a multiple of this event's
++          'refresh' argument.
++          If this is set, the refresh argument must not be 0.
++        </description>
++      </entry>
++      <entry name="variable_rate" value="0x20" since="3">
++        <description summary="presentation is at a variable refresh rate">
++          The display hardware is operating at a variable refresh rate, with
++          updates to this surface consistently determining the display refresh
++          timing. The definition of 'consistent' is compositor policy.
++
++          The content update was displayed as soon as possible after it became
++          ready, but no sooner than 'refresh' nanoseconds after the previous
++          presentation on this surface. In other words, the presentation time
++          was determined by when this surface's content became ready, not by
++          a periodic display refresh or by updates to other surfaces.
++
++          If this is set, the refresh argument must not be 0.
++        </description>
++      </entry>
++    </enum>
++
++    <event name="presented" type="destructor">
++      <description summary="the content update was displayed">
++        The associated content update was displayed to the user at the
++        indicated time (tv_sec_hi/lo, tv_nsec). For the interpretation of
++        the timestamp, see presentation.clock_id event.
++
++        The timestamp corresponds to the time when the content update
++        turned into light the first time on the surface's main output.
++        Compositors may approximate this from the framebuffer flip
++        completion events from the system, and the latency of the
++        physical display path if known.
++
++        This event is preceded by all related sync_output events
++        telling which output's refresh cycle the feedback corresponds
++        to, i.e. the main output for the surface. Compositors are
++        recommended to choose the output containing the largest part
++        of the wl_surface, or keeping the output they previously
++        chose. Having a stable presentation output association helps
++        clients predict future output refreshes (vblank).
++
++        The 'refresh' argument gives the compositor's prediction of how
++        many nanoseconds after tv_sec, tv_nsec the very next output
++        refresh may occur. This is to further aid clients in
++        predicting future refreshes, i.e., estimating the timestamps
++        targeting the next few vblanks. If such prediction cannot
++        usefully be done, the argument is zero.
++
++        For version 2 and later, if the output does not have a constant
++        refresh rate, explicit video mode switches excluded, then the
++        refresh argument must be either an appropriate rate picked by the
++        compositor (e.g. fastest rate), or 0 if no such rate exists.
++        For version 1, if the output does not have a constant refresh rate,
++        the refresh argument must be zero.
++
++        If the 'fixed_rate' flag is set, then the refresh argument is
++        the output's constant refresh rate. If the 'variable_rate' flag
++        is set, then the refresh argument is the output's fastest refresh
++        rate.
++
++        The 64-bit value combined from seq_hi and seq_lo is the value
++        of the output's vertical retrace counter when the content
++        update was first scanned out to the display. This value must
++        be compatible with the definition of MSC in
++        GLX_OML_sync_control specification. Note, that if the display
++        path has a non-zero latency, the time instant specified by
++        this counter may differ from the timestamp's.
++
++        If the output does not have a concept of vertical retrace or a
++        refresh cycle, or the output device is self-refreshing without
++        a way to query the refresh count, then the arguments seq_hi
++        and seq_lo must be zero.
++      </description>
++      <arg name="tv_sec_hi" type="uint"
++           summary="high 32 bits of the seconds part of the presentation timestamp"/>
++      <arg name="tv_sec_lo" type="uint"
++           summary="low 32 bits of the seconds part of the presentation timestamp"/>
++      <arg name="tv_nsec" type="uint"
++           summary="nanoseconds part of the presentation timestamp"/>
++      <arg name="refresh" type="uint" summary="nanoseconds till next refresh"/>
++      <arg name="seq_hi" type="uint"
++           summary="high 32 bits of refresh counter"/>
++      <arg name="seq_lo" type="uint"
++           summary="low 32 bits of refresh counter"/>
++      <arg name="flags" type="uint" enum="kind" summary="combination of 'kind' values"/>
++    </event>
++
++    <event name="discarded" type="destructor">
++      <description summary="the content update was not displayed">
++        The content update was never displayed to the user.
++      </description>
++    </event>
++  </interface>
++
++</protocol>
+diff --git a/engine/src/flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h b/engine/src/flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h
+new file mode 100644
+index 00000000000..0290213c1c2
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h
+@@ -0,0 +1,37 @@
++// Copyright 2013 The Flutter Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef FLUTTER_SHELL_PLATFORM_LINUX_WAYLAND_PROTOCOLS_WAYLAND_PROTOCOLS_H_
++#define FLUTTER_SHELL_PLATFORM_LINUX_WAYLAND_PROTOCOLS_WAYLAND_PROTOCOLS_H_
++
++#include <wayland-client.h>
++
++// Code generated by wayland-scanner 1.20 and later calls
++// wl_proxy_marshal_flags(), which older versions of libwayland, such as the one
++// in the sysroot, don't have. It is implemented here the same way libwayland
++// does, with functions every version has.
++#ifndef WL_MARSHAL_FLAG_DESTROY
++#define WL_MARSHAL_FLAG_DESTROY (1 << 0)
++
++static inline struct wl_proxy* fl_wl_proxy_marshal_finish(
++    struct wl_proxy* proxy,
++    struct wl_proxy* new_proxy,
++    uint32_t flags) {
++  if ((flags & WL_MARSHAL_FLAG_DESTROY) != 0) {
++    wl_proxy_destroy(proxy);
++  }
++  return new_proxy;
++}
++
++#define wl_proxy_marshal_flags(proxy, opcode, interface, version, flags, ...) \
++  fl_wl_proxy_marshal_finish(                                                 \
++      proxy,                                                                  \
++      wl_proxy_marshal_constructor_versioned(proxy, opcode, interface,        \
++                                             version, ##__VA_ARGS__),         \
++      flags)
++#endif
++
++#include "flutter/shell/platform/linux/wayland_protocols/presentation-time-client-protocol.h"
++
++#endif  // FLUTTER_SHELL_PLATFORM_LINUX_WAYLAND_PROTOCOLS_WAYLAND_PROTOCOLS_H_
+diff --git a/engine/src/flutter/shell/platform/linux/wayland_protocols/wayland_scanner.py b/engine/src/flutter/shell/platform/linux/wayland_protocols/wayland_scanner.py
+new file mode 100644
+index 00000000000..d3df00d8289
+--- /dev/null
++++ b/engine/src/flutter/shell/platform/linux/wayland_protocols/wayland_scanner.py
+@@ -0,0 +1,29 @@
++#!/usr/bin/env python3
++#
++# Copyright 2013 The Flutter Authors. All rights reserved.
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import argparse
++import shutil
++import subprocess
++import sys
++
++
++def main():
++  parser = argparse.ArgumentParser(description='Generates the client code for a Wayland protocol.')
++  parser.add_argument('--protocol', required=True, help='The protocol XML file.')
++  parser.add_argument('--header', required=True, help='The client header to write.')
++  parser.add_argument('--code', required=True, help='The marshalling code to write.')
++  args = parser.parse_args()
++
++  scanner = shutil.which('wayland-scanner')
++  if scanner is None:
++    sys.exit('wayland-scanner not found, install the Wayland development tools')
++
++  subprocess.check_call([scanner, '--strict', 'client-header', args.protocol, args.header])
++  subprocess.check_call([scanner, '--strict', 'private-code', args.protocol, args.code])
++
++
++if __name__ == '__main__':
++  main()
