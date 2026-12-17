@@ -13,9 +13,9 @@ generated with wayland-scanner at build time.
  .../src/flutter/shell/platform/linux/BUILD.gn |   2 +
  .../flutter/shell/platform/linux/fl_engine.cc |  10 +
  .../shell/platform/linux/fl_engine_private.h  |  14 +
- .../shell/platform/linux/fl_subsurface.cc     |  96 +++++-
- .../shell/platform/linux/fl_subsurface.h      |  18 ++
- .../platform/linux/fl_subsurface_test.cc      | 122 ++++++++
+ .../shell/platform/linux/fl_subsurface.cc     |  98 +++++-
+ .../shell/platform/linux/fl_subsurface.h      |  22 +-
+ .../platform/linux/fl_subsurface_test.cc      | 139 ++++++++
  .../linux/fl_view_renderer_subsurface.cc      |  10 +
  .../platform/linux/fl_wayland_display.cc      |  34 +-
  .../platform/linux/fl_wayland_display_test.cc |  62 ++++
@@ -25,7 +25,7 @@ generated with wayland-scanner at build time.
  .../wayland_protocols/presentation-time.xml   | 296 ++++++++++++++++++
  .../wayland_protocols/wayland_protocols.h     |  37 +++
  .../wayland_protocols/wayland_scanner.py      |  29 ++
- 15 files changed, 893 insertions(+), 20 deletions(-)
+ 15 files changed, 915 insertions(+), 21 deletions(-)
  create mode 100644 engine/src/flutter/shell/platform/linux/wayland_protocols/BUILD.gn
  create mode 100644 engine/src/flutter/shell/platform/linux/wayland_protocols/presentation-time.xml
  create mode 100644 engine/src/flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h
@@ -98,7 +98,7 @@ index d70a5d5e0e9..658c56fecbc 100644
   * fl_engine_set_implicit_view:
   * @engine: an #FlEngine.
 diff --git a/engine/src/flutter/shell/platform/linux/fl_subsurface.cc b/engine/src/flutter/shell/platform/linux/fl_subsurface.cc
-index 918db439872..5427d2692ca 100644
+index a45e66e03b1..dcb6ff35278 100644
 --- a/engine/src/flutter/shell/platform/linux/fl_subsurface.cc
 +++ b/engine/src/flutter/shell/platform/linux/fl_subsurface.cc
 @@ -6,33 +6,107 @@
@@ -211,28 +211,32 @@ index 918db439872..5427d2692ca 100644
                                  struct wl_surface* parent_surface) {
    FlSubsurface* self =
        FL_SUBSURFACE(g_object_new(fl_subsurface_get_type(), nullptr));
-@@ -41,6 +115,7 @@ FlSubsurface* fl_subsurface_new(struct wl_compositor* compositor,
+@@ -40,6 +114,7 @@ FlSubsurface* fl_subsurface_new(struct wl_compositor* compositor,
+   self->surface = wl_compositor_create_surface(compositor);
    self->subsurface = wl_subcompositor_get_subsurface(
        subcompositor, self->surface, parent_surface);
-   wl_subsurface_set_sync(self->subsurface);
 +  self->presentation = presentation;
  
    // Give the subsurface an empty input region so pointer, touch and keyboard
    // events pass through to the parent (GTK) surface, which handles all input
-@@ -61,3 +136,20 @@ void fl_subsurface_set_position(FlSubsurface* self, gint x, gint y) {
+@@ -79,5 +154,24 @@ void fl_subsurface_set_desync(FlSubsurface* self) {
+ 
+ void fl_subsurface_destroy(FlSubsurface* self) {
    g_return_if_fail(FL_IS_SUBSURFACE(self));
-   wl_subsurface_set_position(self->subsurface, x, y);
++
++  g_mutex_lock(&self->feedback_mutex);
++  self->presentation = nullptr;
++  g_clear_pointer(&self->feedback, wp_presentation_feedback_destroy);
++  g_mutex_unlock(&self->feedback_mutex);
++
+   g_clear_pointer(&self->subsurface, wl_subsurface_destroy);
  }
 +
 +void fl_subsurface_request_presentation_time(FlSubsurface* self) {
 +  g_return_if_fail(FL_IS_SUBSURFACE(self));
 +
-+  if (self->presentation == nullptr) {
-+    return;
-+  }
-+
 +  g_mutex_lock(&self->feedback_mutex);
-+  if (self->feedback == nullptr) {
++  if (self->presentation != nullptr && self->feedback == nullptr) {
 +    self->feedback =
 +        wp_presentation_feedback(self->presentation, self->surface);
 +    wp_presentation_feedback_add_listener(self->feedback, &kFeedbackListener,
@@ -241,7 +245,7 @@ index 918db439872..5427d2692ca 100644
 +  g_mutex_unlock(&self->feedback_mutex);
 +}
 diff --git a/engine/src/flutter/shell/platform/linux/fl_subsurface.h b/engine/src/flutter/shell/platform/linux/fl_subsurface.h
-index 17af5b6b186..99bc2fa4784 100644
+index 821153d51eb..da7f813fc1e 100644
 --- a/engine/src/flutter/shell/platform/linux/fl_subsurface.h
 +++ b/engine/src/flutter/shell/platform/linux/fl_subsurface.h
 @@ -10,6 +10,7 @@
@@ -278,9 +282,16 @@ index 17af5b6b186..99bc2fa4784 100644
                                  struct wl_surface* parent_surface);
  
  /**
-@@ -57,6 +64,17 @@ struct wl_surface* fl_subsurface_get_surface(FlSubsurface* subsurface);
+@@ -81,10 +88,23 @@ void fl_subsurface_set_desync(FlSubsurface* subsurface);
+  * @subsurface: an #FlSubsurface.
+  *
+  * Destroys the Wayland subsurface, removing it from its parent surface so it
+- * is no longer shown.
++ * is no longer shown. Presentation times are no longer reported, so this must
++ * be called on the GTK thread before a reference held by another thread can be
++ * the last one.
   */
- void fl_subsurface_set_position(FlSubsurface* subsurface, gint x, gint y);
+ void fl_subsurface_destroy(FlSubsurface* subsurface);
  
 +/**
 + * fl_subsurface_request_presentation_time:
@@ -288,8 +299,8 @@ index 17af5b6b186..99bc2fa4784 100644
 + *
 + * Requests the #FlSubsurface::presented signal to be emitted when the next
 + * commit of the surface is shown on a vblank. Does nothing while a request is
-+ * pending, or if the compositor doesn't report presentation times. May be
-+ * called from any thread.
++ * pending, after fl_subsurface_destroy(), or if the compositor doesn't report
++ * presentation times. May be called from any thread.
 + */
 +void fl_subsurface_request_presentation_time(FlSubsurface* subsurface);
 +
@@ -297,7 +308,7 @@ index 17af5b6b186..99bc2fa4784 100644
  
  #endif  // FLUTTER_SHELL_PLATFORM_LINUX_FL_SUBSURFACE_H_
 diff --git a/engine/src/flutter/shell/platform/linux/fl_subsurface_test.cc b/engine/src/flutter/shell/platform/linux/fl_subsurface_test.cc
-index 16f27fa384b..f6eeeba1dec 100644
+index ce41f3438c7..67c7b0b7138 100644
 --- a/engine/src/flutter/shell/platform/linux/fl_subsurface_test.cc
 +++ b/engine/src/flutter/shell/platform/linux/fl_subsurface_test.cc
 @@ -8,10 +8,29 @@
@@ -330,7 +341,7 @@ index 16f27fa384b..f6eeeba1dec 100644
  
  class FlSubsurfaceTest : public flutter::testing::WaylandTest {
   protected:
-@@ -90,3 +109,106 @@ TEST_F(FlSubsurfaceTest, Destroy) {
+@@ -112,3 +131,123 @@ TEST_F(FlSubsurfaceTest, Destroy) {
  
    g_object_unref(subsurface);
  }
@@ -437,12 +448,29 @@ index 16f27fa384b..f6eeeba1dec 100644
 +
 +  g_object_unref(subsurface);
 +}
++
++TEST_F(FlSubsurfaceTest, DestroySubsurfaceStopsPresentationTime) {
++  g_autoptr(FlSubsurface) subsurface = CreateSubsurface();
++  ASSERT_NE(subsurface, nullptr);
++
++  fl_subsurface_request_presentation_time(subsurface);
++
++  EXPECT_CALL(wayland,
++              DestroyObject(::testing::StrEq("wp_presentation_feedback")));
++  fl_subsurface_destroy(subsurface);
++  ::testing::Mock::VerifyAndClearExpectations(&wayland);
++
++  EXPECT_CALL(wayland,
++              CreateObject(::testing::StrEq("wp_presentation_feedback")))
++      .Times(0);
++  fl_subsurface_request_presentation_time(subsurface);
++}
 diff --git a/engine/src/flutter/shell/platform/linux/fl_view_renderer_subsurface.cc b/engine/src/flutter/shell/platform/linux/fl_view_renderer_subsurface.cc
-index 2fb99cdc35b..02a8f271a38 100644
+index c8d80d66bc2..17f902b826b 100644
 --- a/engine/src/flutter/shell/platform/linux/fl_view_renderer_subsurface.cc
 +++ b/engine/src/flutter/shell/platform/linux/fl_view_renderer_subsurface.cc
-@@ -131,6 +131,12 @@ static void update_subsurface_position(FlViewRendererSubsurface* self) {
-   fl_subsurface_set_position(self->subsurface, x, y);
+@@ -212,6 +212,12 @@ static void clear_subsurface(FlViewRendererSubsurface* self) {
+   self->presented_height = 0;
  }
  
 +static void subsurface_presented_cb(FlViewRendererSubsurface* self,
@@ -451,10 +479,10 @@ index 2fb99cdc35b..02a8f271a38 100644
 +  fl_engine_notify_vblank(self->engine, time_ns, frame_interval_ns);
 +}
 +
- // Make a subsurface on @parent_surface and an EGL context that presents frames
- // to it. Must be called with the frame mutex held, as the raster thread
- // presents to these objects.
-@@ -146,6 +152,9 @@ static void create_subsurface(FlViewRendererSubsurface* self,
+ static void create_subsurface(FlViewRendererSubsurface* self,
+                               struct wl_surface* parent_surface) {
+   GtkWidget* widget = GTK_WIDGET(self);
+@@ -224,6 +230,9 @@ static void create_subsurface(FlViewRendererSubsurface* self,
  
    self->subsurface =
        fl_wayland_display_create_subsurface(wayland_display, parent_surface);
@@ -463,15 +491,15 @@ index 2fb99cdc35b..02a8f271a38 100644
 +                          G_CONNECT_SWAPPED);
    update_subsurface_position(self);
  
-   GtkAllocation allocation;
-@@ -415,6 +424,7 @@ static void fl_view_renderer_subsurface_present_layers(
-   // context. This reads the engine's frame texture directly, as the subsurface
-   // context shares resources with the engine.
-   if (width > 0 && height > 0) {
-+    fl_subsurface_request_presentation_time(self->subsurface);
-     fl_subsurface_egl_present(self->egl,
-                               fl_framebuffer_get_texture_id(self->framebuffer),
-                               width, height, fence);
+   // A new subsurface is synchronized with its parent, which holds back every
+@@ -552,6 +561,7 @@ static void fl_view_renderer_subsurface_present_layers(
+       self->egl_subsurface = subsurface;
+       self->egl_scale = scale;
+     }
++    fl_subsurface_request_presentation_time(subsurface);
+     fl_subsurface_egl_present(self->egl, texture_id, width, height, fence);
+   }
+ 
 diff --git a/engine/src/flutter/shell/platform/linux/fl_wayland_display.cc b/engine/src/flutter/shell/platform/linux/fl_wayland_display.cc
 index 6285943a627..6b30045ec0a 100644
 --- a/engine/src/flutter/shell/platform/linux/fl_wayland_display.cc
@@ -626,11 +654,11 @@ index 6aedbc2afeb..e84685c8a9c 100644
 +  fl_mock_wayland_free_surface(parent_surface);
 +}
 diff --git a/engine/src/flutter/shell/platform/linux/testing/mock_wayland.cc b/engine/src/flutter/shell/platform/linux/testing/mock_wayland.cc
-index 08c477a22ff..136a477f48b 100644
+index add71a73720..0560d571ef1 100644
 --- a/engine/src/flutter/shell/platform/linux/testing/mock_wayland.cc
 +++ b/engine/src/flutter/shell/platform/linux/testing/mock_wayland.cc
-@@ -9,6 +9,8 @@
- 
+@@ -10,6 +10,8 @@
+ #include <cstdarg>
  #include <vector>
  
 +#include "flutter/shell/platform/linux/wayland_protocols/wayland_protocols.h"
@@ -638,7 +666,7 @@ index 08c477a22ff..136a477f48b 100644
  using namespace flutter::testing;
  
  // The fake object all Wayland proxies are made of. libwayland's struct wl_proxy
-@@ -33,9 +35,17 @@ static MockWayland* mock = nullptr;
+@@ -35,9 +37,17 @@ static MockWayland* mock = nullptr;
  // Registries that have been created and are waiting to be sent the globals.
  static std::vector<MockProxy*>* pending_registries = nullptr;
  
@@ -656,7 +684,7 @@ index 08c477a22ff..136a477f48b 100644
  }
  
  MockWayland::~MockWayland() {
-@@ -44,6 +54,30 @@ MockWayland::~MockWayland() {
+@@ -46,6 +56,30 @@ MockWayland::~MockWayland() {
    }
    delete pending_registries;
    pending_registries = nullptr;
@@ -687,7 +715,7 @@ index 08c477a22ff..136a477f48b 100644
  }
  
  static MockProxy* proxy_new(const struct wl_interface* interface,
-@@ -88,9 +122,42 @@ void flutter::testing::fl_mock_wayland_free_surface(
+@@ -92,9 +126,42 @@ void flutter::testing::fl_mock_wayland_free_surface(
    delete reinterpret_cast<MockProxy*>(surface);
  }
  
@@ -731,7 +759,7 @@ index 08c477a22ff..136a477f48b 100644
  static struct wl_proxy* marshal_constructor(
      struct wl_proxy* proxy,
      uint32_t opcode,
-@@ -102,12 +169,22 @@ static struct wl_proxy* marshal_constructor(
+@@ -106,12 +173,22 @@ static struct wl_proxy* marshal_constructor(
      mock->Request(proxy_interface_name(mock_proxy), opcode);
    }
  
@@ -754,7 +782,7 @@ index 08c477a22ff..136a477f48b 100644
    }
  
    return reinterpret_cast<struct wl_proxy*>(new_proxy);
-@@ -138,7 +215,7 @@ struct wl_proxy* wl_proxy_marshal_constructor_versioned(
+@@ -151,7 +228,7 @@ struct wl_proxy* wl_proxy_marshal_constructor_versioned(
    return marshal_constructor(proxy, opcode, interface, version);
  }
  
@@ -763,7 +791,7 @@ index 08c477a22ff..136a477f48b 100644
  // Used by libwayland 1.19.91 and later, which route every request through this
  // function instead of the ones above.
  struct wl_proxy* wl_proxy_marshal_flags(struct wl_proxy* proxy,
-@@ -167,15 +244,9 @@ struct wl_proxy* wl_proxy_marshal_flags(struct wl_proxy* proxy,
+@@ -189,15 +266,9 @@ struct wl_proxy* wl_proxy_marshal_flags(struct wl_proxy* proxy,
  
  void wl_proxy_destroy(struct wl_proxy* proxy) {
    MockProxy* mock_proxy = reinterpret_cast<MockProxy*>(proxy);
@@ -782,7 +810,7 @@ index 08c477a22ff..136a477f48b 100644
    proxy_free(mock_proxy);
  }
  
-@@ -193,15 +264,13 @@ uint32_t wl_proxy_get_version(struct wl_proxy* proxy) {
+@@ -219,15 +290,13 @@ uint32_t wl_proxy_get_id(struct wl_proxy* proxy) {
  }
  
  int wl_display_roundtrip(struct wl_display* display) {
@@ -802,7 +830,7 @@ index 08c477a22ff..136a477f48b 100644
      if (registry->listener == nullptr) {
        continue;
      }
-@@ -219,6 +288,22 @@ int wl_display_roundtrip(struct wl_display* display) {
+@@ -245,6 +314,22 @@ int wl_display_roundtrip(struct wl_display* display) {
        listener->global(registry->listener_data, registry_proxy, name++,
                         wl_subcompositor_interface.name, 1);
      }
@@ -826,7 +854,7 @@ index 08c477a22ff..136a477f48b 100644
  
    return 0;
 diff --git a/engine/src/flutter/shell/platform/linux/testing/mock_wayland.h b/engine/src/flutter/shell/platform/linux/testing/mock_wayland.h
-index dea633bf7cc..0be18e8bf16 100644
+index 0dd8424cd8a..46128d6593a 100644
 --- a/engine/src/flutter/shell/platform/linux/testing/mock_wayland.h
 +++ b/engine/src/flutter/shell/platform/linux/testing/mock_wayland.h
 @@ -5,6 +5,8 @@
@@ -838,7 +866,7 @@ index dea633bf7cc..0be18e8bf16 100644
  #include <cstdint>
  
  #include "gmock/gmock.h"
-@@ -47,6 +49,12 @@ class MockWayland {
+@@ -49,6 +51,12 @@ class MockWayland {
    bool has_compositor = true;
    bool has_subcompositor = true;
  
@@ -851,7 +879,7 @@ index dea633bf7cc..0be18e8bf16 100644
    // Set to true to make wl_egl_window_create() fail.
    bool egl_window_create_fails = false;
  };
-@@ -60,6 +68,16 @@ struct wl_surface* fl_mock_wayland_get_surface();
+@@ -62,6 +70,16 @@ struct wl_surface* fl_mock_wayland_get_surface();
  // Releases a surface returned by fl_mock_wayland_get_surface().
  void fl_mock_wayland_free_surface(struct wl_surface* surface);
  
