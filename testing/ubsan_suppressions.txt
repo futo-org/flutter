@@ -1,0 +1,3 @@
+function:*
+alignment:flutter/shell/platform/linux/fl_standard_message_codec.cc
+nonnull-attribute:flutter/shell/platform/linux/fl_value.cc

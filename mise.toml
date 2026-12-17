@@ -93,6 +93,34 @@ run = [{ task = "engine:build host_debug" }]
 description = "Build the host engine in release mode"
 run = [{ task = "engine:build host_release" }]
 
+[tasks."engine:test:release"]
+description = "Build and run the Linux embedder unit tests in release mode, passing any arguments to the tests"
+dir = "{{config_root}}/source"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+et build -c host_release //flutter/shell/platform/linux:flutter_linux_unittests
+xvfb-run -a engine/src/out/host_release/exe.unstripped/flutter_linux_unittests "$@"
+'''
+
+[tasks."engine:test:sanitizers"]
+description = "Build and run the Linux embedder unit tests unoptimized with the address and undefined behavior sanitizers, passing any arguments to the tests"
+dir = "{{config_root}}/source"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+target_dir=host_debug_unopt_sanitizers
+engine/src/flutter/tools/gn --target-dir "$target_dir" --runtime-mode debug --unoptimized --prebuilt-dart-sdk --asan --ubsan --no-rbe
+third_party/ninja/ninja -C "engine/src/out/$target_dir" flutter/shell/platform/linux:flutter_linux_unittests
+
+source engine/src/flutter/testing/sanitizer_suppressions.sh > /dev/null
+export ASAN_OPTIONS="$ASAN_OPTIONS:detect_leaks=0"
+export UBSAN_OPTIONS="suppressions={{config_root}}/testing/ubsan_suppressions.txt:halt_on_error=1:print_stacktrace=1"
+xvfb-run -a "engine/src/out/$target_dir/exe.unstripped/flutter_linux_unittests" "$@"
+'''
+
 [tasks."release:engine"]
 description = "Build the release mode GTK and embedder engines published in releases"
 dir = "{{config_root}}/source"
