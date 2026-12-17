@@ -14,7 +14,7 @@ mise run engine:sync
 mise run engine:build:release
 ```
 
-`patches:apply` applies the patches as commits on a detached HEAD in `source`. To change a patch, change those commits and run `mise run patches:export`.
+`patches:apply` applies the patches as commits on a detached HEAD in `source`. To change a patch, change those commits and run `mise run patches:export`. `source` then shows as modified in git, but only `patches` should be committed. Staging `source`, e.g. with `git add source` or `git commit -a`, pins it to the local commit with the patches applied, which the release workflow rejects.
 
 ## Testing
 
@@ -38,7 +38,7 @@ mise run engine:sync
 mise run patches:apply
 ```
 
-`engine:sync` runs `gclient sync -D` in `source` to update the engine dependencies to the ones the new version uses. If a patch doesn't apply, fix the conflict in `source` and run `git -C source am --continue`. Then run `mise run patches:export`, build and test it, and commit `source` and `patches`.
+`engine:sync` runs `gclient sync -D` in `source` to update the engine dependencies to the ones the new version uses. If a patch doesn't apply, fix the conflict in `source` and run `git -C source am --continue`. Then run `mise run patches:export`, build and test it, and commit with `git add patches && git commit`. This includes the new Flutter version of `source`, which `patches:apply` has already staged.
 
 ## Releases
 
